@@ -110,16 +110,23 @@ function sameJson(a, b) {
   const keys = Object.keys(a);
   return keys.length === Object.keys(b).length && keys.every((k) => Object.hasOwn(b, k) && sameJson(a[k], b[k]));
 }
-// Scripts an install can run (Codex P2 on #35): npm runs a hook above on install, and the hook can call another script
-// (`prepare: "npm run build"`), which can call another. A script is reachable when it is a hook, when a reachable
-// script's value names it as a whole word (`npm run build`, `yarn build`, `run-s build lint`, `node --run build`), or
-// when it is the `pre<name>` / `post<name>` of a reachable script. Not a shell parser: quotes and backslashes are
-// dropped before matching (so `"bu""ild"` still names `build`), and a reachable value with a wildcard, a variable, a
-// substitution, a brace or a glob (`*`, `?`, `[`, `{`, `$`, a backtick, `%`), or any script name with a character
-// outside SCRIPT_NAME, makes every script reachable. Returns the Set of names, or null for every script.
-const SCRIPT_NAME = /^[A-Za-z0-9_:.\-/@+]+$/;
+// One script can run another (Codex P2s on #35), so the rules below follow scripts through each other. From a set of
+// start scripts, `reach` collects every script they can run in one version of the file: a script reaches another when
+// its value names it as a whole word (`npm run build`, `yarn build`, `pnpm build`, `npm run-script build`,
+// `node --run build`, `run-s build lint`), or names an npm alias of it (`npm t` / `npm tst` run `test`, `npm restart`
+// runs `restart`, `stop` and `start`); and npm's `pre<name>` / `post<name>` of a reached script are reached too. Not a
+// shell parser: quotes and backslashes are dropped before matching (so `"bu""ild"` still names `build`). It returns
+// null, meaning "cannot tell", when a reached value holds a variable or substitution (`$`, a backtick, `%`), a glob or
+// brace in a word with no `/` (a script wildcard such as `build:*`; a file glob such as `tests/**/*.test.ts` has a
+// `/`), or runs scripts in another folder or package that this file does not hold (SCRIPT_ELSEWHERE), or when any
+// script name has a character outside SCRIPT_NAME.
+const SCRIPT_NAME = /^[A-Za-z0-9_:.\-@+]+$/;
 const SCRIPT_NAME_CHAR = /[A-Za-z0-9_:.\-/@+]/;
-const SCRIPT_DOUBT = /[*?[{$`%]/;
+const SCRIPT_VARIABLE = /[$`%]/;
+const SCRIPT_WILDCARD = /[*?[\]{}]/;
+const SCRIPT_ELSEWHERE = /(?:^|\s)(?:--prefix|--workspaces?|-ws?|-C|--cwd|--dir|--filter|-F|-r|--recursive)(?=[\s=]|$)|\b(?:cd|pushd)\s|\b(?:lerna|turbo|nx|explore|workspace|workspaces)\b/;
+const SCRIPT_ALIASES = new Map([['t', ['test']], ['tst', ['test']], ['restart', ['stop', 'start']]]);
+const unquote = (value) => value.replace(/["'\\]/g, '');
 function namesScript(value, name) {
   for (let i = value.indexOf(name); i !== -1; i = value.indexOf(name, i + 1)) {
     const before = value[i - 1]; const after = value[i + name.length];
@@ -127,22 +134,29 @@ function namesScript(value, name) {
   }
   return false;
 }
-function installReachable(scripts, names) {
+const scriptDoubt = (value) => SCRIPT_VARIABLE.test(value) || SCRIPT_ELSEWHERE.test(value)
+  || value.split(/\s+/).some((word) => SCRIPT_WILDCARD.test(word) && !word.includes('/'));
+// scripts: one version's scripts. starts: names to start from. names: every script name in either version.
+// Returns the Set of reached names (missing ones included), or null.
+function reach(scripts, starts, names) {
+  if (!starts.length) return new Set();
+  if (names.some((n) => !SCRIPT_NAME.test(n))) return null;
   const reached = new Set();
-  const todo = INSTALL_SCRIPTS.filter((k) => Object.hasOwn(scripts, k));
-  if (todo.length && names.some((n) => !SCRIPT_NAME.test(n))) return null;
+  const todo = [...starts];
   while (todo.length) {
     const n = todo.pop();
     if (reached.has(n)) continue;
     reached.add(n);
     for (const hook of [`pre${n}`, `post${n}`]) if (names.includes(hook)) todo.push(hook);
     if (!Object.hasOwn(scripts, n)) continue;
-    const value = scripts[n].replace(/["'\\]/g, '');
-    if (SCRIPT_DOUBT.test(value)) return null;
+    const value = unquote(scripts[n]);
+    if (scriptDoubt(value)) return null;
     for (const m of names) if (namesScript(value, m)) todo.push(m);
+    for (const [word, targets] of SCRIPT_ALIASES) if (namesScript(value, word)) todo.push(...targets);
   }
   return reached;
 }
+const installs = (value) => INSTALL_COMMAND.test(value) || INSTALL_COMMAND.test(unquote(value));
 const stringScripts = (s) => isPlainObject(s) && Object.values(s).every((v) => typeof v === 'string');
 // file: the PR's file entry. contents: { head, base }, the decoded text at the head SHA and the merge base (null
 // where a read failed). True only when every rule above holds; false for anything else, an exception included.
@@ -167,15 +181,21 @@ function scriptsOnlyManifest(file, contents) {
     const hs = h.scripts; const bs = b.scripts;
     if (!stringScripts(hs) || !stringScripts(bs)) return false;
     for (const k of INSTALL_SCRIPTS) if (Object.hasOwn(hs, k) !== Object.hasOwn(bs, k) || hs[k] !== bs[k]) return false;
-    // No script an install can reach, in either version, was added, removed or changed.
+    // Every script that was added, removed or changed. Held when an install hook reaches it in either version (the
+    // hook's behaviour changed). A removed script installs nothing (a caller of it now fails), so nothing more is
+    // asked of it. An added or changed one is held when it, or anything it reaches in the head (its pre/post scripts
+    // included), installs something, or when that cannot be told.
     const names = [...new Set([...Object.keys(hs), ...Object.keys(bs)])];
-    const reachHead = installReachable(hs, names);
-    const reachBase = installReachable(bs, names);
+    const hooksIn = (scripts) => INSTALL_SCRIPTS.filter((k) => Object.hasOwn(scripts, k));
+    const reachHead = reach(hs, hooksIn(hs), names);
+    const reachBase = reach(bs, hooksIn(bs), names);
     for (const k of names) {
-      const changed = Object.hasOwn(hs, k) !== Object.hasOwn(bs, k) || hs[k] !== bs[k];
-      if (changed && (!reachHead || !reachBase || reachHead.has(k) || reachBase.has(k))) return false;
+      if (Object.hasOwn(hs, k) === Object.hasOwn(bs, k) && hs[k] === bs[k]) continue;
+      if (!reachHead || !reachBase || reachHead.has(k) || reachBase.has(k)) return false;
+      if (!Object.hasOwn(hs, k)) continue;
+      const runs = reach(hs, [k], names);
+      if (!runs || [...runs].some((n) => Object.hasOwn(hs, n) && installs(hs[n]))) return false;
     }
-    for (const [k, v] of Object.entries(hs)) if ((!Object.hasOwn(bs, k) || bs[k] !== v) && INSTALL_COMMAND.test(v)) return false;
     return true;
   } catch { return false; }
 }

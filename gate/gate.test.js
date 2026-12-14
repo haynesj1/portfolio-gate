@@ -1766,3 +1766,71 @@ test('#34 (Codex P2 on #35): a script an install hook reaches is held when it ch
   // No install hook at all: the real portfolio-ops#586 texts still pass.
   assert.equal(g.scriptsOnlyManifest(pj(), { head: fixture34('portfolio-ops-586.head.json'), base: fixture34('portfolio-ops-586.base.json') }), true);
 });
+
+test('#34 (second Codex P2 on #35): a changed script is held when anything it runs installs something', () => {
+  const s = (scripts) => text({ ...PJ, scripts });
+  const hold = (head, baseScripts, msg) => held(pj(), both(s(head), s(baseScripts)), 'package.json', msg);
+  const pass = (head, baseScripts, msg) => passed(pj(), both(s(head), s(baseScripts)), msg);
+  // Codex's case: an unchanged installer script, called by a changed one.
+  hold({ bootstrap: 'npm ci', test: 'npm run bootstrap && node --test' }, { bootstrap: 'npm ci', test: 'node --test' }, 'delegates to npm ci');
+  // Through another script, and through each way of calling one.
+  hold({ a: 'npm run b', b: 'npm ci', test: 'npm run a' }, { a: 'npm run b', b: 'npm ci', test: 'node --test' }, 'transitive');
+  for (const call of ['yarn bootstrap', 'pnpm bootstrap', 'pnpm run bootstrap', 'npm run-script bootstrap', 'node --run bootstrap', 'run-s lint bootstrap', 'bun run bootstrap']) {
+    hold({ bootstrap: 'curl -s x', test: call }, { bootstrap: 'curl -s x', test: 'node --test' }, call);
+  }
+  // npm aliases: `npm t` runs test, `npm restart` runs restart, stop and start.
+  hold({ test: 'npx jest', ci: 'npm t' }, { test: 'npx jest', ci: 'node a' }, 'npm t');
+  hold({ start: 'npx serve', go: 'npm restart' }, { start: 'npx serve', go: 'node a' }, 'npm restart');
+  // `npm test` and `npm start` name their scripts directly.
+  hold({ test: 'npx jest', ci: 'npm test' }, { test: 'npx jest', ci: 'node a' }, 'npm test');
+  // The changed script's own pre/post scripts run with it: an unchanged pretest that installs holds a test edit.
+  hold({ pretest: 'npm ci', test: 'node --test b' }, { pretest: 'npm ci', test: 'node --test a' }, 'unchanged pretest installs');
+  hold({ test: 'node --test b', posttest: 'npm run setup', setup: 'pip install x' }, { test: 'node --test a', posttest: 'npm run setup', setup: 'pip install x' }, 'posttest -> setup installs');
+  // An added pre/post script that installs is held by its own value.
+  hold({ test: 'node --test', pretest: 'npx x' }, { test: 'node --test' }, 'pretest added that installs');
+  hold({ test: 'node --test', posttest: 'npm i x' }, { test: 'node --test' }, 'posttest added that installs');
+  // An added pre/post script of an installer script that installs nothing itself passes: npm already ran the
+  // installer, unchanged, and the new script adds no install.
+  pass({ bootstrap: 'npm ci', prebootstrap: 'node check.js' }, { bootstrap: 'npm ci' }, 'prebootstrap added');
+  // A removed script installs nothing (its callers fail): it passes unless an install hook reaches it.
+  pass({ test: 'node --test' }, { test: 'node --test', bootstrap: 'npm ci' }, 'installer removed');
+  pass({ test: 'node --test' }, { test: 'node --test', old: 'node old.js' }, 'ordinary script removed');
+  // Quotes inside an installer name do not hide it.
+  hold({ test: 'n""px foo' }, { test: 'node --test' }, 'quoted npx');
+  hold({ boot: "n'p'm ci", test: 'npm run boot' }, { boot: "n'p'm ci", test: 'node --test' }, 'quoted npm ci, delegated');
+  // Cannot tell: a variable, a substitution or a script wildcard in what the changed script runs.
+  for (const call of ['npm run $X', 'npm run `cat x`', 'npm run %X%', 'run-p "lint:*"', 'npm-run-all build:*', 'npm run b{uild,}', 'npm run buil?']) {
+    hold({ test: call }, { test: 'node --test' }, `cannot tell: ${call}`);
+  }
+  // A file glob (it has a `/`) is not a script wildcard.
+  pass({ test: "node --test 'tests/**/*.test.ts'" }, { test: 'node --test' }, 'file glob');
+  // Scripts of another folder or package, which this file does not hold.
+  for (const call of ['npm --prefix app run build', 'npm -w app run build', 'npm --workspace=app run build', 'npm run build --workspaces', 'cd app && npm run build',
+    'pnpm -C app build', 'pnpm --dir app build', 'pnpm -r build', 'pnpm --filter app build', 'yarn --cwd app build', 'yarn workspace app build', 'yarn workspaces foreach run build',
+    'lerna run build', 'turbo run build', 'nx run app:build', 'npm explore x -- npm run build', 'pushd app && npm run build']) {
+    hold({ test: call }, { test: 'node --test' }, `elsewhere: ${call}`);
+  }
+  // A script name with a `/` or another unusual character: cannot tell.
+  hold({ 'a/b': 'x', test: 'node --test b' }, { 'a/b': 'x', test: 'node --test a' }, 'name with a slash');
+  // Ordinary calls between scripts that install nothing pass.
+  pass({ build: 'tsc', test: 'npm run build && node --test b' }, { build: 'tsc', test: 'node --test a' }, 'delegates to build');
+});
+
+test('#34: ordinary script edits in the served repos still pass; their cross-package scripts are held', () => {
+  // portfolio-ops#586: the changed test script reaches nothing that installs.
+  assert.equal(g.scriptsOnlyManifest(pj(), { head: fixture34('portfolio-ops-586.head.json'), base: fixture34('portfolio-ops-586.base.json') }), true);
+  // london-living-app app/package.json (prepare: svelte-kit sync): edit test, which calls test:unit and test:e2e.
+  const londonBase = fixture34('london-living-app-182.base.json');
+  const london = JSON.parse(londonBase);
+  const edit = (pkg, name, value) => `${JSON.stringify({ ...pkg, scripts: { ...pkg.scripts, [name]: value } }, null, '\t')}\n`;
+  const app = 'app/package.json';
+  passed(pj(app), new Map([[app, { head: edit(london, 'test', `${london.scripts.test} && npm run lint`), base: londonBase }]]), 'london test');
+  passed(pj(app), new Map([[app, { head: edit(london, 'test:unit', 'vitest --coverage'), base: londonBase }]]), 'london test:unit');
+  held(pj(app), new Map([[app, { head: edit(london, 'copy-data', 'npx x'), base: londonBase }]]), app, 'london copy-data installs');
+  // 2026-goals-assistant (prepare: husky): edit test; its lint runs `npm --prefix web`, another package, so an edit to it is held.
+  const goalsBase = fixture34('2026-goals-assistant.json');
+  const goals = JSON.parse(goalsBase);
+  passed(pj(), both(edit(goals, 'test', `${goals.scripts.test} --test-reporter=spec`), goalsBase), '2026 test');
+  passed(pj(), both(edit(goals, 'evals', 'node tests/evals/run.mjs --all'), goalsBase), '2026 evals');
+  held(pj(), both(edit(goals, 'lint', `${goals.scripts.lint} && npm run check:clean`), goalsBase), 'package.json', '2026 lint (another package)');
+});
