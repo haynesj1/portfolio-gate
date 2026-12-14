@@ -76,6 +76,79 @@ function classifyFile(file) {
   return { low: false, why: `code change ${filename}` };
 }
 
+// A package.json that only changes ordinary scripts (issue #34; portfolio-ops decision 0023, answer 5a). The file
+// name alone makes package.json a dependency change; it stops being one only when the workflow read the file at the
+// head SHA and at the merge base, and this check shows from both texts that nothing but `scripts` changed, no script
+// npm runs on install changed, and no added or changed script installs something. An allowlist, so a key npm adds
+// later is held. Anything it cannot show (a failed read, a parse error, a rename, no patch) is a dependency change.
+const PACKAGE_JSON = /(^|\/)package\.json$/;
+// Scripts npm runs on `npm install` / `npm ci`: never passed, however they change.
+const INSTALL_SCRIPTS = ['preinstall', 'install', 'postinstall', 'prepublish', 'preprepare', 'prepare', 'postprepare', 'dependencies'];
+// A script value that installs something at run time (case-insensitive). The issue's list, widened: a package manager
+// with an install-like subcommand anywhere after it on the same command (flags such as `--prefix app` in between),
+// bare `yarn`, other ecosystems' installers and the usual downloaders.
+const INSTALL_COMMAND = new RegExp([
+  String.raw`\bnpm\b[^;&|\n]*?\s(?:i|in|ins|inst|insta|instal|install|isntall|add|ci|clean-install|ic|install-clean|isntall-clean|it|cit|install-test|install-ci-test|exec|x|update|up|upgrade|udpate|rebuild|rb|link|ln)\b`,
+  String.raw`\bnpx\b`,
+  String.raw`\bpnpm\b[^;&|\n]*?\s(?:i|install|add|dlx|exec|x|update|up|upgrade|rebuild|link|ln|fetch|import)\b`,
+  String.raw`\bpnpx\b`,
+  String.raw`\byarn\b[^;&|\n]*?\s(?:add|install|dlx|up|upgrade|upgrade-interactive|link|global)\b`,
+  String.raw`\byarn\s*(?:$|[;&|)])`,
+  String.raw`\bbunx\b`,
+  String.raw`\bbun\b[^;&|\n]*?\s(?:i|install|add|x|update|link)\b`,
+  String.raw`\bcorepack\b`,
+  String.raw`\bpip[0-9.]*\s+install\b`, String.raw`\b-m\s+pip\b`,
+  String.raw`\buv\s+(?:add|pip|tool|sync)\b`, String.raw`\buv\b[^;&|\n]*?\s--with\b`, String.raw`\buvx\b`, String.raw`\bpipx\b`,
+  String.raw`\b(?:gem|cargo|brew|deno)\s+install\b`, String.raw`\bgo\s+(?:install|get)\b`, String.raw`\bapt(?:-get)?\s+install\b`,
+  String.raw`\bcurl\b`, String.raw`\bwget\b`,
+].join('|'), 'i');
+// Deep equality of two values from JSON.parse.
+function sameJson(a, b) {
+  if (a === b) return true;
+  if (Array.isArray(a) || Array.isArray(b)) return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((x, i) => sameJson(x, b[i]));
+  if (!isPlainObject(a) || !isPlainObject(b)) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every((k) => Object.hasOwn(b, k) && sameJson(a[k], b[k]));
+}
+const stringScripts = (s) => isPlainObject(s) && Object.values(s).every((v) => typeof v === 'string');
+// file: the PR's file entry. contents: { head, base }, the decoded text at the head SHA and the merge base (null
+// where a read failed). True only when every rule above holds; false for anything else, an exception included.
+function scriptsOnlyManifest(file, contents) {
+  try {
+    if (!isPlainObject(file) || typeof file.filename !== 'string' || !PACKAGE_JSON.test(file.filename)) return false;
+    if (file.status !== 'modified' || file.previous_filename) return false;
+    if (typeof file.patch !== 'string' || !file.patch) return false;
+    if (!isPlainObject(contents)) return false;
+    const { head, base } = contents;
+    if (typeof head !== 'string' || typeof base !== 'string' || head.startsWith('﻿') || base.startsWith('﻿')) return false;
+    const h = JSON.parse(head);
+    const b = JSON.parse(base);
+    if (!isPlainObject(h) || !isPlainObject(b)) return false;
+    for (const k of new Set([...Object.keys(h), ...Object.keys(b)])) {
+      if (k === 'scripts') continue;
+      if (!Object.hasOwn(h, k) || !Object.hasOwn(b, k) || !sameJson(h[k], b[k])) return false;
+    }
+    const inHead = Object.hasOwn(h, 'scripts');
+    if (inHead !== Object.hasOwn(b, 'scripts')) return false;
+    if (!inHead) return true;
+    const hs = h.scripts; const bs = b.scripts;
+    if (!stringScripts(hs) || !stringScripts(bs)) return false;
+    for (const k of INSTALL_SCRIPTS) if (Object.hasOwn(hs, k) !== Object.hasOwn(bs, k) || hs[k] !== bs[k]) return false;
+    for (const [k, v] of Object.entries(hs)) if ((!Object.hasOwn(bs, k) || bs[k] !== v) && INSTALL_COMMAND.test(v)) return false;
+    return true;
+  } catch { return false; }
+}
+// Which package.json files the workflow reads for scriptsOnlyManifest: changed ones that are modified (not renamed)
+// and have a patch. Every other file needs no read: it is a dependency change by name, or not one at all.
+const manifestReadPlan = (files) => (Array.isArray(files) ? files : [])
+  .filter((f) => isPlainObject(f) && typeof f.filename === 'string' && PACKAGE_JSON.test(f.filename)
+    && f.status === 'modified' && !f.previous_filename && typeof f.patch === 'string' && f.patch !== '')
+  .map((f) => f.filename);
+// Is `name`, one path of file `f`, a package.json the gate showed is not a dependency change? `contents` is the
+// workflow's Map path → { head, base }; a missing Map or entry means no.
+const scriptsOnlyFor = (f, name, contents) => name === f.filename && PACKAGE_JSON.test(name)
+  && contents instanceof Map && scriptsOnlyManifest(f, contents.get(name));
+
 // Agent-safe tier (portfolio-ops decision 0005). Opt-in per repo through
 // `.ops.yml` on the default branch (a protected path, so agents can't change
 // it in a PR). A PR qualifies only if it is an agent PR for a linked, queued,
@@ -209,7 +282,9 @@ function countPrTestLines(files) {
 // checked tier needs all of them); `why` is the first, the one the status names.
 // The repo, branch and issue rules stop at the first failure: none of them is
 // a reason the checked tier accepts, so nothing after them can matter.
-function agentSafe({ headRef, files, policy, issue }) {
+// manifestContents: Map path → { head, base } of package.json texts (issue #34); absent means every package.json
+// is a dependency change, as before.
+function agentSafe({ headRef, files, policy, issue, manifestContents }) {
   const no = (code, why) => ({ ok: false, why, reasons: [{ code, why }] });
   if (!policy?.agentSafe) return no('not-enabled', 'agent-safe tier not enabled for this repo');
   if (!/^(claude|codex)\//.test(headRef || '')) return no('branch', 'not an agent branch');
@@ -222,7 +297,7 @@ function agentSafe({ headRef, files, policy, issue }) {
   for (const f of files) {
     // A rename touches two paths: both must be allowed.
     for (const name of pathsOf(f)) {
-      if (isDependencyFile(name) || isPackageConfig(name)) add('dependency', `dependency or package-manager file ${name}`);
+      if ((isDependencyFile(name) || isPackageConfig(name)) && !scriptsOnlyFor(f, name, manifestContents)) add('dependency', `dependency or package-manager file ${name}`);
       if (matchesAny(name, policy.sensitive)) add('sensitive', `sensitive path ${name}`);
       if (matchesAny(name, policy.pivotal)) add('pivotal', `pivotal path ${name}`);
     }
@@ -395,7 +470,8 @@ function approvedCopy({ list, files, contents }) {
 // commits: authors of every commit on the PR (logins), used so that code
 // pushed onto a Dependabot branch by anyone else loses the Dependabot path.
 // approvedCopies / copyContents: see approvedCopy above (absent: no approved copies).
-function classify({ author, title, labels, files, commitAuthors = [], headRef, policy, issue, approvedCopies, copyContents }) {
+// manifestContents: see agentSafe (absent: every package.json is a dependency change).
+function classify({ author, title, labels, files, commitAuthors = [], headRef, policy, issue, approvedCopies, copyContents, manifestContents }) {
   const copy = approvedCopy({ list: approvedCopies, files, contents: copyContents });
   if (copy.ok) return { risk: 'low', reasons: copy.reasons, agentWhy: null };
   const protectedPaths = files.flatMap(pathsOf).filter(isProtected);
@@ -427,7 +503,7 @@ function classify({ author, title, labels, files, commitAuthors = [], headRef, p
   const results = files.flatMap((f) => (pathsOf(f).length > 1 ? [classifyFile(f), classifyFile({ ...f, filename: f.previous_filename })] : [classifyFile(f)]));
   const blockers = results.filter((r) => !r.low).map((r) => r.why);
   if (!blockers.length && !sensitive.length && !pivotal.length) return { risk: 'low', reasons: [...new Set(results.map((r) => r.why))], agentWhy: null };
-  const safe = agentSafe({ headRef, files, policy, issue });
+  const safe = agentSafe({ headRef, files, policy, issue, manifestContents });
   if (safe.ok) return { risk: 'agent', reasons: [safe.why], agentWhy: null };
   // risk:checked: reasons are the rules that put it there, all from the allowlist.
   if (checkedTier(safe, policy, issue)) return { risk: 'checked', reasons: [...new Set(safe.reasons.map((r) => r.why))], agentWhy: safe.why };
@@ -760,4 +836,4 @@ function decide(input) {
   return { risk, reasons, agentWhy, review, secondReview: second, overridden, approved, check, ruling: ruling?.result ?? null, settled, state, description };
 }
 
-module.exports = { specPathOf, specApproved, pivotalByCheck, touchesPivotal, checkVerdict, rulingVerdict, rulingCovers, markerLine, VERDICT_MARKERS, CHECKABLE_REASONS, approvedListError, approvedCopyPlan, approvedCopy, decodeContent, copyHash, ACTIONS_BOT, codexFindingsAnswered, secondReview, pathsOf, countTestLines, countPrTestLines, REMOVED_TEST_LINE, parseOpsPolicy, globToRegExp, linkedIssue, agentSafe, classify, classifyFile, isPatchBump, verdictFor, reviewState, humanApproved, reviewOverridden, decide };
+module.exports = { scriptsOnlyManifest, manifestReadPlan, specPathOf, specApproved, pivotalByCheck, touchesPivotal, checkVerdict, rulingVerdict, rulingCovers, markerLine, VERDICT_MARKERS, CHECKABLE_REASONS, approvedListError, approvedCopyPlan, approvedCopy, decodeContent, copyHash, ACTIONS_BOT, codexFindingsAnswered, secondReview, pathsOf, countTestLines, countPrTestLines, REMOVED_TEST_LINE, parseOpsPolicy, globToRegExp, linkedIssue, agentSafe, classify, classifyFile, isPatchBump, verdictFor, reviewState, humanApproved, reviewOverridden, decide };

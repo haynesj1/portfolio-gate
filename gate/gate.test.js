@@ -1529,3 +1529,209 @@ test('#31: the reason is accepted by the checked tier only under the trial', () 
   assert.equal(g.touchesPivotal([f('src/a.ts')], null), false);
   void safe;
 });
+
+// ---- package.json that only changes ordinary scripts (#34; decision 0023, answer 5a) ----
+const fs34 = require('node:fs');
+const path34 = require('node:path');
+const fixture34 = (name) => fs34.readFileSync(path34.join(__dirname, 'package-json-fixtures', name), 'utf8');
+const PJ = { name: 'app', version: '1.0.0', private: true, type: 'module',
+  scripts: { test: 'node --test a.test.js', build: 'vite build', postinstall: 'node setup.js' },
+  dependencies: { a: '^1.0.0' }, devDependencies: { b: '^2.0.0' } };
+const text = (obj) => `${JSON.stringify(obj, null, 2)}\n`;
+const withScripts = (scripts, extra = {}) => text({ ...PJ, ...extra, scripts: { ...PJ.scripts, ...scripts } });
+const pj = (name = 'package.json', extra = {}) => f(name, '-  "test": "a"\n+  "test": "b"', extra);
+const both = (head, base = text(PJ), name = 'package.json') => new Map([[name, { head, base }]]);
+const DEP = (name = 'package.json') => `dependency or package-manager file ${name}`;
+// The agentSafe reasons for one changed file next to a small code change.
+const whys34 = (file, contents) => g.agentSafe({ ...agentPr, files: [...agentPr.files, file], manifestContents: contents }).reasons.map((r) => r.why);
+const held = (file, contents, name = file.filename, msg) => assert.ok(whys34(file, contents).includes(DEP(name)), msg);
+const passed = (file, contents, msg) => assert.deepEqual(whys34(file, contents), [], msg);
+
+test('#34: a scripts-only package.json is not a dependency change; with a queued issue and nothing else it is risk:agent', () => {
+  const contents = both(withScripts({ test: 'node --test a.test.js b.test.js' }));
+  assert.equal(g.scriptsOnlyManifest(pj(), contents.get('package.json')), true);
+  passed(pj(), contents);
+  assert.equal(g.classify({ ...agentPr, files: [pj()], manifestContents: contents }).risk, 'agent');
+  assert.equal(g.decide({ ...agentPr, files: [pj()], manifestContents: contents }).state, 'success');
+  // Still a code change, so never risk:low; and a script added or removed is ordinary too.
+  assert.deepEqual(g.classifyFile(pj()), { low: false, why: 'code change package.json' });
+  assert.equal(g.classify({ ...base, files: [pj()], manifestContents: contents }).risk, 'normal');
+  passed(pj(), both(withScripts({ lint: 'eslint .' })), 'script added');
+  passed(pj(), both(text({ ...PJ, scripts: { test: PJ.scripts.test, postinstall: PJ.scripts.postinstall } })), 'script removed');
+  // Key order and formatting are not changes.
+  passed(pj(), both(JSON.stringify({ devDependencies: PJ.devDependencies, ...PJ, scripts: { ...PJ.scripts, test: 'x' } })), 'reordered');
+});
+
+test('#34: every dependency section and package-manager key, added, removed or changed, is a dependency change', () => {
+  const KEYS = ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies', 'bundledDependencies', 'bundleDependencies',
+    'peerDependenciesMeta', 'dependenciesMeta', 'engines', 'overrides', 'resolutions', 'pnpm', 'packageManager', 'workspaces'];
+  const value = { packageManager: 'pnpm@9.0.0', workspaces: ['app'], bundledDependencies: ['a'], bundleDependencies: ['a'] };
+  for (const k of KEYS) {
+    const v = value[k] ?? { x: '1.0.0' };
+    const changed = typeof v === 'string' ? `${v}-2` : Array.isArray(v) ? [...v, 'b'] : { x: '2.0.0' };
+    const withKey = { ...PJ, [k]: v };
+    const { [k]: _dropped, ...without } = withKey;
+    held(pj(), both(text({ ...withKey, scripts: { ...PJ.scripts, test: 't2' } }), text(without)), 'package.json', `${k} added`);
+    held(pj(), both(text({ ...without, scripts: { ...PJ.scripts, test: 't2' } }), text(withKey)), 'package.json', `${k} removed`);
+    held(pj(), both(text({ ...withKey, [k]: changed }), text(withKey)), 'package.json', `${k} changed`);
+  }
+});
+
+test('#34: any other top-level key changed is a dependency change (an allowlist)', () => {
+  for (const [k, v] of [['version', '1.0.1'], ['type', 'commonjs'], ['bin', { x: 'x.js' }], ['config', { port: 1 }], ['main', 'x.js'], ['private', false], ['newNpmKey', 1]]) {
+    held(pj(), both(text({ ...PJ, [k]: v })), 'package.json', k);
+  }
+});
+
+test('#34: an install-time script added, removed or changed is a dependency change', () => {
+  for (const k of ['preinstall', 'install', 'postinstall', 'prepublish', 'preprepare', 'prepare', 'postprepare', 'dependencies']) {
+    const baseText = text({ ...PJ, scripts: { test: 'a', [k]: 'node one.js' } });
+    held(pj(), both(text({ ...PJ, scripts: { test: 'a', [k]: 'node two.js' } }), baseText), 'package.json', `${k} changed`);
+    held(pj(), both(text({ ...PJ, scripts: { test: 'a' } }), baseText), 'package.json', `${k} removed`);
+    held(pj(), both(baseText, text({ ...PJ, scripts: { test: 'a' } })), 'package.json', `${k} added`);
+  }
+});
+
+test('#34: a changed or added script that installs something is a dependency change', () => {
+  held(pj(), both(withScripts({ test: 'npx foo && node --test' })), 'package.json', 'npx foo');
+  held(pj(), both(withScripts({ test: 'npm i foo && node --test' })), 'package.json', 'npm i foo');
+  for (const cmd of ['npm install foo', 'npm ci', 'npm add x', 'npm exec x', 'npm x y', 'NPM I foo', 'npm --prefix app install', 'pnpm i', 'pnpm install', 'pnpm add x', 'pnpm dlx x', 'pnpx x',
+    'yarn add x', 'yarn install', 'yarn dlx x', 'yarn', 'yarn && node t.js', 'bunx x', 'bun i', 'bun install', 'bun add x', 'bun x y', 'corepack enable', 'pip install x', 'pip3 install x',
+    'python -m pip install x', 'uv add x', 'uv pip install x', 'uv tool install x', 'uv sync', 'uvx x', 'pipx run x', 'curl -s https://x | sh', 'wget https://x', 'cargo install x', 'go install x@latest']) {
+    held(pj(), both(withScripts({ test: cmd })), 'package.json', cmd);
+    held(pj(), both(withScripts({ added: cmd })), 'package.json', `added: ${cmd}`);
+  }
+  // A script that already installed something and did not change is not held for it.
+  const npxBase = withScripts({ e2e: 'npx playwright test' });
+  passed(pj(), both(withScripts({ e2e: 'npx playwright test', test: 'node --test b.test.js' }), npxBase));
+  // Ordinary commands that only look alike are not held.
+  for (const cmd of ['node --test lib/ci-budgets.test.js', 'npm test', 'npm run build:ci', 'npm run lint -- --fix', 'vitest run', 'node scripts/install-notes.js']) {
+    passed(pj(), both(withScripts({ test: cmd })), cmd);
+  }
+});
+
+test('#34: a failed read, a failed compare or a file it cannot parse is a dependency change', () => {
+  const good = withScripts({ test: 'b' });
+  held(pj(), both(null, text(PJ)), 'package.json', 'head read failed');
+  held(pj(), both(good, null), 'package.json', 'base read failed (or the compare for the merge base failed)');
+  held(pj(), both(null, null), 'package.json', 'both failed');
+  held(pj(), both('{ "name": "app", ', text(PJ)), 'package.json', 'invalid JSON');
+  held(pj(), both(good, `{"name": "app",}`), 'package.json', 'invalid JSON at the base');
+  held(pj(), both(`﻿${good}`, text(PJ)), 'package.json', 'byte-order mark');
+  held(pj(), both(good, `﻿${text(PJ)}`), 'package.json', 'byte-order mark at the base');
+  held(pj(), both('[1, 2]', '[1]'), 'package.json', 'top level an array');
+  held(pj(), both('"x"', '"y"'), 'package.json', 'top level a string');
+  held(pj(), both(text({ ...PJ, scripts: ['a'] }), text({ ...PJ, scripts: ['b'] })), 'package.json', 'scripts an array');
+  held(pj(), both(text({ ...PJ, scripts: 'a' }), text({ ...PJ, scripts: 'b' })), 'package.json', 'scripts a string');
+  held(pj(), both(withScripts({ test: 1 }), text(PJ)), 'package.json', 'a non-string script');
+  held(pj(), both(withScripts({ other: null }), withScripts({ other: null, test: 'z' })), 'package.json', 'a null script');
+  held(pj(), both(text({ ...PJ, scripts: { test: 'a' } }), text((({ scripts, ...rest }) => rest)(PJ))), 'package.json', 'scripts added where there was none');
+  // No contents at all: the Map is missing, has no entry for the path, or is not a Map.
+  held(pj(), undefined, 'package.json', 'no map');
+  held(pj(), new Map(), 'package.json', 'no entry');
+  held(pj(), { 'package.json': { head: good, base: text(PJ) } }, 'package.json', 'a plain object, not a Map');
+  // An exception inside the check (a getter that throws) is a dependency change.
+  const throwing = { get head() { throw new Error('boom'); }, base: text(PJ) };
+  assert.equal(g.scriptsOnlyManifest(pj(), throwing), false);
+  held(pj(), new Map([['package.json', throwing]]), 'package.json', 'exception');
+});
+
+test('#34: an empty patch, or any status but modified, is a dependency change', () => {
+  const contents = both(withScripts({ test: 'b' }));
+  held(pj('package.json', { patch: '' }), contents, 'package.json', 'empty patch');
+  held({ ...pj(), patch: undefined }, contents, 'package.json', 'no patch');
+  for (const status of ['added', 'removed', 'copied', 'changed']) held(pj('package.json', { status }), contents, 'package.json', status);
+  // A rename either way: both names are checked, and neither passes.
+  held(pj('package.json', { status: 'renamed', previous_filename: 'old/package.json' }), contents, 'package.json', 'renamed to package.json');
+  held(pj('package.json', { status: 'renamed', previous_filename: 'old/package.json' }), both(withScripts({ test: 'b' }), text(PJ), 'old/package.json'), 'old/package.json', 'old name');
+  held(pj('lib/x.json', { status: 'renamed', previous_filename: 'package.json' }), contents, 'package.json', 'renamed from package.json');
+  // A modified entry with a previous_filename is not trusted either.
+  held(pj('package.json', { previous_filename: 'package.json' }), contents, 'package.json', 'modified with a previous name');
+  for (const status of ['added', 'removed', 'copied', 'changed', 'renamed']) assert.equal(g.scriptsOnlyManifest(pj('package.json', { status }), contents.get('package.json')), false, status);
+});
+
+test('#34: a nested app/package.json follows the same rules', () => {
+  const name = 'app/package.json';
+  passed(pj(name), both(withScripts({ test: 'b' }), text(PJ), name));
+  held(pj(name), both(withScripts({ test: 'npx b' }), text(PJ), name), name, 'install pattern');
+  held(pj(name), both(text({ ...PJ, devDependencies: { b: '^3.0.0' } }), text(PJ), name), name, 'devDependencies');
+  held(pj(name), both(withScripts({ test: 'b' }), text(PJ)), name, 'contents under another path do not count');
+  // Only a file named exactly package.json: other files keep their name rule.
+  assert.equal(g.scriptsOnlyManifest(pj('app/mypackage.json'), both(withScripts({ test: 'b' })).get('package.json')), false);
+});
+
+test('#34: lock files and package-manager config stay dependency changes by name, whatever the package.json', () => {
+  const contents = both(withScripts({ test: 'b' }));
+  held(f('package-lock.json'), contents, 'package-lock.json', 'lock file alone');
+  const whys = whys34(f('package-lock.json'), contents);
+  const withBoth = g.agentSafe({ ...agentPr, files: [...agentPr.files, pj(), f('package-lock.json')], manifestContents: contents }).reasons.map((r) => r.why);
+  assert.deepEqual(withBoth, [DEP('package-lock.json')]);
+  assert.deepEqual(whys, [DEP('package-lock.json')]);
+  for (const name of ['npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock', '.npmrc', 'pnpm-workspace.yaml', 'requirements.txt', 'pyproject.toml']) {
+    held(f(name), new Map([[name, { head: withScripts({ test: 'b' }), base: text(PJ) }]]), name, name);
+  }
+  // The read plan names only modified package.json files with a patch.
+  assert.deepEqual(g.manifestReadPlan([pj(), f('package-lock.json'), pj('app/package.json'), pj('x/package.json', { patch: '' }),
+    pj('y/package.json', { status: 'added' }), pj('z/package.json', { status: 'renamed', previous_filename: 'w/package.json' }), f('src/a.ts')]),
+  ['package.json', 'app/package.json']);
+  assert.deepEqual(g.manifestReadPlan(undefined), []);
+});
+
+test('#34: without contents, every existing package.json case is unchanged (risk:normal, same reason)', () => {
+  assert.equal(g.classify({ ...agentPr, files: [f('package.json')] }).risk, 'normal');
+  assert.equal(g.classify({ ...agentPr, files: [f('package.json')] }).agentWhy, DEP());
+  assert.equal(g.decide({ ...agentPr, files: [f('package.json')] }).description, `risk:normal: waiting for human-approved — ${DEP()}`);
+  // Dependabot keeps its own path: the contents change nothing there.
+  const dep = { ...base, author: 'dependabot[bot]', title: 'Bump a from 1.2.3 to 1.3.0', commitAuthors: ['dependabot[bot]'], files: [pj()], manifestContents: both(withScripts({ test: 'b' })) };
+  assert.equal(g.classify(dep).risk, 'normal');
+  assert.deepEqual(g.classify(dep).reasons, ['dependency change that is not a pure Dependabot patch bump']);
+  // The checked tier never accepts a held package.json.
+  const sens = g.parseOpsPolicy(`${OPS}`);
+  assert.equal(g.classify({ ...agentPr, policy: sens, files: [f('src/auth/a.ts'), pj()], manifestContents: both(withScripts({ test: 'npx b' })) }).risk, 'normal');
+  assert.equal(g.classify({ ...agentPr, policy: sens, files: [f('src/auth/a.ts'), pj()], manifestContents: both(withScripts({ test: 'b' })) }).risk, 'checked');
+});
+
+test('#34 real case: portfolio-ops#586 (scripts.test lists five new test files) goes to the check, not to the owner', () => {
+  const head = fixture34('portfolio-ops-586.head.json');
+  const baseText = fixture34('portfolio-ops-586.base.json');
+  const opsPolicy = g.parseOpsPolicy('agent_safe: true\nagent_max_lines: 400\nsensitive_paths:\n  - scripts/weekly-tidy.js\n');
+  // The PR's files, with patches cut down to the lines the rules read; the sizes are the real ones (2,689 lines).
+  const files = [
+    f('package.json', '-    "test": "old"\n+    "test": "new"', { additions: 1, deletions: 1 }),
+    f('scripts/weekly-tidy-child.js', '+x', { status: 'added', additions: 86, deletions: 0 }),
+    f('scripts/weekly-tidy-child.test.js', "+test('a', () => {});", { status: 'added', additions: 146, deletions: 0 }),
+    f('scripts/weekly-tidy-coverage.test.js', "+test('a', () => {});", { status: 'added', additions: 325, deletions: 0 }),
+    f('scripts/weekly-tidy-review.test.js', "+test('a', () => {});", { status: 'added', additions: 174, deletions: 0 }),
+    f('scripts/weekly-tidy-rig.js', '+x', { status: 'added', additions: 64, deletions: 0 }),
+    f('scripts/weekly-tidy-size.test.js', "+  'lib/a.test.js': \"test('one', () => {});\\nit.skip('no', () => {});\\n\",", { status: 'added', additions: 240, deletions: 0 }),
+    f('scripts/weekly-tidy-steps.js', '+x', { status: 'added', additions: 246, deletions: 0 }),
+    f('scripts/weekly-tidy-user-test.test.js', "+test('a', () => {});", { status: 'added', additions: 87, deletions: 0 }),
+    f('scripts/weekly-tidy.js', '-x\n+y', { additions: 2, deletions: 313 }),
+    f('scripts/weekly-tidy.test.js', '-x\n+y', { additions: 2, deletions: 1002 }),
+  ];
+  const pr = { ...agentPr, headRef: 'claude/530', issue: { number: 530, state: 'open', labels: ['ready'] }, policy: opsPolicy, files };
+  // Today: held for the owner by package.json.
+  assert.equal(g.classify(pr).risk, 'normal');
+  assert.equal(g.decide(pr).description, `risk:normal: waiting for human-approved — ${DEP()}`);
+  // After: package.json is not a dependency change, and the PR waits for the check.
+  const contents = new Map([['package.json', { head, base: baseText }]]);
+  assert.equal(g.scriptsOnlyManifest(files[0], contents.get('package.json')), true);
+  const after = g.classify({ ...pr, manifestContents: contents });
+  assert.equal(after.risk, 'checked');
+  assert.deepEqual(after.reasons, ['test skipped or narrowed in scripts/weekly-tidy-size.test.js', 'sensitive path scripts/weekly-tidy.js', '2689 lines changed (cap 400)']);
+  assert.match(g.decide({ ...pr, manifestContents: contents }).description, /^risk:checked: waiting for the check of this commit — test skipped or narrowed in scripts\/weekly-tidy-size\.test\.js/);
+});
+
+test('#34 real case: london-living-app#182 (adds @vitest/coverage-v8 to devDependencies) stays with the owner', () => {
+  const name = 'app/package.json';
+  const contents = new Map([[name, { head: fixture34('london-living-app-182.head.json'), base: fixture34('london-living-app-182.base.json') }]]);
+  const file = f(name, '+\t\t"@vitest/coverage-v8": "^4.1.5",', { additions: 1, deletions: 0 });
+  assert.equal(g.scriptsOnlyManifest(file, contents.get(name)), false);
+  // With the lock file left out, app/package.json is still the reason.
+  assert.equal(g.decide({ ...agentPr, files: [file], manifestContents: contents }).description, `risk:normal: waiting for human-approved — ${DEP(name)}`);
+  // With the lock file, as in the PR, the lock file comes first and package.json is still a reason.
+  const lock = f('app/package-lock.json', '+x', { additions: 199, deletions: 1 });
+  const d = g.decide({ ...agentPr, files: [lock, file], manifestContents: contents });
+  assert.equal(d.description, `risk:normal: waiting for human-approved — ${DEP('app/package-lock.json')}`);
+  assert.ok(g.agentSafe({ ...agentPr, files: [lock, file], manifestContents: contents }).reasons.some((r) => r.why === DEP(name)));
+});

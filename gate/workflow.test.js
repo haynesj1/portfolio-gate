@@ -24,8 +24,8 @@ const labelled = (at, extra = {}) => ({ event: 'labeled', label: { name: 'human-
 const run = (sha, at, pr = 1, path = '.github/workflows/pr-gate.yml') => ({ head_sha: sha, created_at: at, path, pull_requests: [{ number: pr }] });
 const code = [{ filename: 'src/app.ts', status: 'modified', patch: '+x', additions: 1 }];
 
-function harness({ headSha = 'H', event = 'pull_request_target', action = 'synchronize', files = code, comments = [], timeline = [], runs = [], labels = [], headRef = 'feature', ops = null, issue = null, openPrs = [], issueEvent = null, pushRef = undefined, reviewComments = [], baseSha = 'BASE', contents = {} }) {
-  const written = []; const added = []; const removed = []; const summary = []; const seenRefs = []; const contentReads = [];
+function harness({ headSha = 'H', event = 'pull_request_target', action = 'synchronize', files = code, comments = [], timeline = [], runs = [], labels = [], headRef = 'feature', ops = null, issue = null, openPrs = [], issueEvent = null, pushRef = undefined, reviewComments = [], baseSha = 'BASE', contents = {}, mergeBase = undefined }) {
+  const written = []; const added = []; const removed = []; const summary = []; const seenRefs = []; const contentReads = []; const compares = [];
   const github = {
     paginate: async (fn, args) => fn(args),
     rest: {
@@ -46,6 +46,12 @@ function harness({ headSha = 'H', event = 'pull_request_target', action = 'synch
       },
       repos: {
         createCommitStatus: async (s) => written.push(s),
+        // The merge base (#34): mergeBase is the SHA to return; undefined fails the call.
+        compareCommitsWithBasehead: async ({ basehead }) => {
+          compares.push(basehead);
+          if (mergeBase === undefined) throw Object.assign(new Error('nf'), { status: 404 });
+          return { data: { merge_base_commit: { sha: mergeBase } } };
+        },
         // contents: `${ref}:${path}` -> file text, or a contents API response object.
         getContent: async ({ path: p, ref }) => {
           if (p !== '.ops.yml') {
@@ -66,7 +72,7 @@ function harness({ headSha = 'H', event = 'pull_request_target', action = 'synch
     payload: issueEvent || { action, label: action === 'labeled' ? { name: 'human-approved' } : undefined, pull_request: { number: 1, updated_at: '2026-11-06T10:00:00Z' } },
   };
   const core = { info() {}, warning() {}, summary: { addHeading() { return this; }, addList(l) { summary.push(...l); return this; }, write: async () => {} } };
-  return { github, run: () => script(github, context, core, require), written, added, removed, summary, seenRefs, contentReads, gate: () => written.filter((s) => s.context === 'review-gate').at(-1) };
+  return { github, run: () => script(github, context, core, require), written, added, removed, summary, seenRefs, contentReads, compares, gate: () => written.filter((s) => s.context === 'review-gate').at(-1) };
 }
 
 test('workflow: owner approval after the head was first seen passes', async () => {
@@ -737,4 +743,106 @@ test('workflow: a spec that stops being approved withdraws the pivotal pass on t
     issue: { number: 7, state: 'open', labels: [{ name: 'ready' }], body: 'No spec any more.' }, comments: [codexComment('H'), verdict('check', 'H', 'pass')], contents: { 'main:specs/home.md': 'Status: approved\n' } });
   await edited.run();
   assert.equal(edited.gate().description, 'risk:normal: waiting for human-approved — pivotal path src/pages/index.astro');
+});
+
+// ---- package.json that only changes ordinary scripts (#34) ------------------
+const PJ_HEAD = 'c'.repeat(40);
+const PJ_PRBASE = 'd'.repeat(40);
+const PJ_MERGE = 'e'.repeat(40);
+const pjBase = `${JSON.stringify({ name: 'x', scripts: { test: 'node --test a.test.js' }, devDependencies: { a: '1.0.0' } }, null, 2)}\n`;
+const pjScripts = `${JSON.stringify({ name: 'x', scripts: { test: 'node --test a.test.js b.test.js' }, devDependencies: { a: '1.0.0' } }, null, 2)}\n`;
+const pjDeps = `${JSON.stringify({ name: 'x', scripts: { test: 'node --test a.test.js' }, devDependencies: { a: '2.0.0' } }, null, 2)}\n`;
+const pjFile = (filename = 'package.json', extra = {}) => ({ filename, status: 'modified', patch: '-a\n+b', additions: 1, deletions: 1, ...extra });
+const pjPr = (extra = {}) => harness({ headSha: PJ_HEAD, baseSha: PJ_PRBASE, mergeBase: PJ_MERGE, headRef: 'claude/7', ops: 'agent_safe: true\n',
+  issue: { number: 7, state: 'open', labels: [{ name: 'ready' }] }, files: [pjFile()], comments: [codexComment(PJ_HEAD)], runs: [run(PJ_HEAD, '2026-11-06T09:00:00Z')],
+  contents: { [`${PJ_HEAD}:package.json`]: pjScripts, [`${PJ_MERGE}:package.json`]: pjBase }, ...extra });
+const PJ_WAIT = 'risk:normal: waiting for human-approved — dependency or package-manager file package.json';
+
+test('workflow: a scripts-only package.json is risk:agent, read by SHA at the head and the merge base, with a summary line (#34)', async () => {
+  const h = pjPr();
+  await h.run();
+  assert.equal(h.gate().state, 'success');
+  assert.equal(h.gate().description, 'risk:agent (agent-safe) and reviewed');
+  assert.deepEqual(h.added, ['risk:agent']);
+  // One compare of the PR's base and head SHAs; reads at the head SHA and the merge base, never a branch name.
+  assert.deepEqual(h.compares, [`${PJ_PRBASE}...${PJ_HEAD}`]);
+  assert.deepEqual(h.contentReads, [`${PJ_HEAD}:package.json`, `${PJ_MERGE}:package.json`]);
+  assert.ok(h.summary.includes('package.json: only scripts changed (not a dependency change)'));
+});
+
+test('workflow: the re-check after a pass makes no new compare or read (#34)', async () => {
+  // The re-check runs (the first pass is published, then everything is gathered again): the issue changes on the
+  // second read so the re-check publishes a new result, and still no file is read twice.
+  let reads = 0;
+  const h = pjPr();
+  const before = { number: 7, state: 'open', labels: [{ name: 'ready' }] };
+  h.github.rest.issues.get = async () => ({ data: reads++ === 0 ? before : { ...before, labels: [{ name: 'ready' }, { name: 'pivotal' }] } });
+  await h.run();
+  assert.deepEqual(h.written.filter((x) => x.context === 'review-gate').map((x) => x.state), ['success', 'pending']);
+  assert.ok(reads >= 2);
+  assert.deepEqual(h.compares, [`${PJ_PRBASE}...${PJ_HEAD}`]);
+  assert.deepEqual(h.contentReads, [`${PJ_HEAD}:package.json`, `${PJ_MERGE}:package.json`]);
+  // An unchanged pass is re-checked too, with no new calls.
+  const same = pjPr();
+  let gets = 0; const get = same.github.rest.pulls.get;
+  same.github.rest.pulls.get = async (a) => { gets++; return get(a); };
+  await same.run();
+  assert.equal(gets, 2);
+  assert.equal(same.compares.length, 1);
+  assert.equal(same.contentReads.length, 2);
+});
+
+test('workflow: no package.json changed, or no agent-safe tier, agent branch or issue: nothing is compared or read (#34)', async () => {
+  const code34 = pjPr({ files: [{ filename: 'src/app.ts', status: 'modified', patch: '+x', additions: 1 }] });
+  await code34.run();
+  assert.deepEqual(code34.compares, []);
+  assert.deepEqual(code34.contentReads, []);
+  assert.deepEqual(code34.added, ['risk:agent']);
+  for (const [why, extra] of [['tier off', { ops: 'agent_safe: false\n' }], ['person\'s branch', { headRef: 'feature/x' }], ['no issue', { issue: null }],
+    ['lock file only', { files: [pjFile('package-lock.json')] }], ['added', { files: [pjFile('package.json', { status: 'added' })] }],
+    ['renamed', { files: [pjFile('package.json', { status: 'renamed', previous_filename: 'old/package.json' })] }], ['empty patch', { files: [pjFile('package.json', { patch: '' })] }]]) {
+    const h = pjPr(extra);
+    await h.run();
+    assert.deepEqual(h.compares, [], why);
+    assert.deepEqual(h.contentReads, [], why);
+    assert.deepEqual(h.added, ['risk:normal'], why);
+  }
+});
+
+test('workflow: a failed compare, a failed read, an unusable SHA or a dependency change keeps package.json with the owner (#34)', async () => {
+  const cases = [
+    ['compare fails', { mergeBase: undefined }, 0],
+    ['merge base not a SHA', { mergeBase: 'main' }, 0],
+    ['head read fails', { contents: { [`${PJ_MERGE}:package.json`]: pjBase } }, 2],
+    ['base read fails', { contents: { [`${PJ_HEAD}:package.json`]: pjScripts } }, 2],
+    ['over the size limit', { contents: { [`${PJ_HEAD}:package.json`]: { type: 'file', path: 'package.json', encoding: 'none', size: 2_000_000, content: '' }, [`${PJ_MERGE}:package.json`]: pjBase } }, 2],
+    ['a symlink', { contents: { [`${PJ_HEAD}:package.json`]: { type: 'symlink', path: 'package.json', target: 'x' }, [`${PJ_MERGE}:package.json`]: pjBase } }, 2],
+    ['a dependency changed', { contents: { [`${PJ_HEAD}:package.json`]: pjDeps, [`${PJ_MERGE}:package.json`]: pjBase } }, 2],
+  ];
+  for (const [why, extra, nReads] of cases) {
+    const h = pjPr(extra);
+    await h.run();
+    assert.equal(h.gate().description, PJ_WAIT, why);
+    assert.deepEqual(h.added, ['risk:normal'], why);
+    assert.equal(h.contentReads.length, nReads, why);
+    assert.ok(!h.summary.some((l) => /only scripts changed/.test(l)), why);
+  }
+  // A PR head or base that is not a commit SHA is never compared or read.
+  const odd = pjPr({ headSha: 'H', comments: [codexComment('H')], runs: [run('H', '2026-11-06T09:00:00Z')] });
+  await odd.run();
+  assert.deepEqual(odd.compares, []);
+  assert.deepEqual(odd.contentReads, []);
+  assert.equal(odd.gate().description, PJ_WAIT);
+});
+
+test('workflow: a nested app/package.json is read under its own path; the lock file beside it still holds the PR (#34)', async () => {
+  const name = 'app/package.json';
+  const h = pjPr({ files: [pjFile(name)], contents: { [`${PJ_HEAD}:${name}`]: pjScripts, [`${PJ_MERGE}:${name}`]: pjBase } });
+  await h.run();
+  assert.deepEqual(h.added, ['risk:agent']);
+  assert.ok(h.summary.includes(`${name}: only scripts changed (not a dependency change)`));
+  const lock = pjPr({ files: [pjFile('app/package-lock.json'), pjFile(name)], contents: { [`${PJ_HEAD}:${name}`]: pjScripts, [`${PJ_MERGE}:${name}`]: pjBase } });
+  await lock.run();
+  assert.equal(lock.gate().description, 'risk:normal: waiting for human-approved — dependency or package-manager file app/package-lock.json');
+  assert.deepEqual(lock.contentReads, [`${PJ_HEAD}:${name}`, `${PJ_MERGE}:${name}`]);
 });
