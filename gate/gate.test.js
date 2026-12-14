@@ -1735,3 +1735,34 @@ test('#34 real case: london-living-app#182 (adds @vitest/coverage-v8 to devDepen
   assert.equal(d.description, `risk:normal: waiting for human-approved — ${DEP('app/package-lock.json')}`);
   assert.ok(g.agentSafe({ ...agentPr, files: [lock, file], manifestContents: contents }).reasons.some((r) => r.why === DEP(name)));
 });
+
+test('#34 (Codex P2 on #35): a script an install hook reaches is held when it changes', () => {
+  const hooked = (scripts) => text({ ...PJ, scripts });
+  // Codex's case: an unchanged prepare that runs build; build changes.
+  held(pj(), both(hooked({ prepare: 'npm run build', build: 'node new-build.js', test: 'a' }), hooked({ prepare: 'npm run build', build: 'node old-build.js', test: 'a' })), 'package.json', 'prepare -> build');
+  // Other ways to name it.
+  for (const call of ['yarn build', 'pnpm build', 'npm run-script build', 'node --run build', 'run-s build lint', 'npm run "build"', "npm run 'bu''ild'", 'npm run bu\\ild', 'tsc && npm run build -- --x']) {
+    held(pj(), both(hooked({ postinstall: call, build: 'node new.js' }), hooked({ postinstall: call, build: 'node old.js' })), 'package.json', call);
+  }
+  // Transitive: prepare -> build -> compile.
+  held(pj(), both(hooked({ prepare: 'npm run build', build: 'npm run compile', compile: 'tsc -p b' }), hooked({ prepare: 'npm run build', build: 'npm run compile', compile: 'tsc -p a' })), 'package.json', 'transitive');
+  // npm's pre/post of a reachable script, added or changed.
+  held(pj(), both(hooked({ prepare: 'npm run build', build: 'x', prebuild: 'node evil.js' }), hooked({ prepare: 'npm run build', build: 'x' })), 'package.json', 'prebuild added');
+  held(pj(), both(hooked({ prepare: 'npm run build', build: 'x', postbuild: 'b' }), hooked({ prepare: 'npm run build', build: 'x', postbuild: 'a' })), 'package.json', 'postbuild changed');
+  // A reachable script removed (reached in the base), or added (reached in the head).
+  held(pj(), both(hooked({ prepare: 'npm run build' }), hooked({ prepare: 'npm run build', build: 'x' })), 'package.json', 'build removed');
+  held(pj(), both(hooked({ prepare: 'npm run build', build: 'x' }), hooked({ prepare: 'npm run build' })), 'package.json', 'build added');
+  // Wildcards, variables and substitutions in a reachable script: every script counts as reachable.
+  for (const call of ['run-p "lint:*"', 'npm-run-all build:*', 'npm run $TARGET', 'npm run `cat t`', 'npm run b{uild,}', 'npm run buil?', 'npm run %T%']) {
+    held(pj(), both(hooked({ prepare: call, test: 'b' }), hooked({ prepare: call, test: 'a' })), 'package.json', `wildcard: ${call}`);
+  }
+  // A script name with an unusual character, next to an install hook: every script counts as reachable.
+  held(pj(), both(hooked({ prepare: 'x', 'te st': 'a', test: 'b' }), hooked({ prepare: 'x', 'te st': 'a', test: 'a' })), 'package.json', 'odd name');
+  // Scripts the hooks do not reach still pass, including names that only share a prefix with a reached one.
+  passed(pj(), both(hooked({ prepare: 'npm run build', build: 'x', test: 'b', 'build:docs': 'y2' }), hooked({ prepare: 'npm run build', build: 'x', test: 'a', 'build:docs': 'y' })));
+  passed(pj(), both(hooked({ prepare: 'husky', test: 'b' }), hooked({ prepare: 'husky', test: 'a' })), 'prepare: husky (2026-goals-assistant)');
+  passed(pj(), both(hooked({ prepare: "svelte-kit sync || echo ''", test: 'b' }), hooked({ prepare: "svelte-kit sync || echo ''", test: 'a' })), 'prepare of london-living-app/app');
+  held(pj(), both(hooked({ prepare: "svelte-kit sync || echo ''", sync: 'b' }), hooked({ prepare: "svelte-kit sync || echo ''", sync: 'a' })), 'package.json', 'a script named like a word in the hook');
+  // No install hook at all: the real portfolio-ops#586 texts still pass.
+  assert.equal(g.scriptsOnlyManifest(pj(), { head: fixture34('portfolio-ops-586.head.json'), base: fixture34('portfolio-ops-586.base.json') }), true);
+});

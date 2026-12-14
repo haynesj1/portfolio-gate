@@ -110,6 +110,39 @@ function sameJson(a, b) {
   const keys = Object.keys(a);
   return keys.length === Object.keys(b).length && keys.every((k) => Object.hasOwn(b, k) && sameJson(a[k], b[k]));
 }
+// Scripts an install can run (Codex P2 on #35): npm runs a hook above on install, and the hook can call another script
+// (`prepare: "npm run build"`), which can call another. A script is reachable when it is a hook, when a reachable
+// script's value names it as a whole word (`npm run build`, `yarn build`, `run-s build lint`, `node --run build`), or
+// when it is the `pre<name>` / `post<name>` of a reachable script. Not a shell parser: quotes and backslashes are
+// dropped before matching (so `"bu""ild"` still names `build`), and a reachable value with a wildcard, a variable, a
+// substitution, a brace or a glob (`*`, `?`, `[`, `{`, `$`, a backtick, `%`), or any script name with a character
+// outside SCRIPT_NAME, makes every script reachable. Returns the Set of names, or null for every script.
+const SCRIPT_NAME = /^[A-Za-z0-9_:.\-/@+]+$/;
+const SCRIPT_NAME_CHAR = /[A-Za-z0-9_:.\-/@+]/;
+const SCRIPT_DOUBT = /[*?[{$`%]/;
+function namesScript(value, name) {
+  for (let i = value.indexOf(name); i !== -1; i = value.indexOf(name, i + 1)) {
+    const before = value[i - 1]; const after = value[i + name.length];
+    if ((before === undefined || !SCRIPT_NAME_CHAR.test(before)) && (after === undefined || !SCRIPT_NAME_CHAR.test(after))) return true;
+  }
+  return false;
+}
+function installReachable(scripts, names) {
+  const reached = new Set();
+  const todo = INSTALL_SCRIPTS.filter((k) => Object.hasOwn(scripts, k));
+  if (todo.length && names.some((n) => !SCRIPT_NAME.test(n))) return null;
+  while (todo.length) {
+    const n = todo.pop();
+    if (reached.has(n)) continue;
+    reached.add(n);
+    for (const hook of [`pre${n}`, `post${n}`]) if (names.includes(hook)) todo.push(hook);
+    if (!Object.hasOwn(scripts, n)) continue;
+    const value = scripts[n].replace(/["'\\]/g, '');
+    if (SCRIPT_DOUBT.test(value)) return null;
+    for (const m of names) if (namesScript(value, m)) todo.push(m);
+  }
+  return reached;
+}
 const stringScripts = (s) => isPlainObject(s) && Object.values(s).every((v) => typeof v === 'string');
 // file: the PR's file entry. contents: { head, base }, the decoded text at the head SHA and the merge base (null
 // where a read failed). True only when every rule above holds; false for anything else, an exception included.
@@ -120,7 +153,7 @@ function scriptsOnlyManifest(file, contents) {
     if (typeof file.patch !== 'string' || !file.patch) return false;
     if (!isPlainObject(contents)) return false;
     const { head, base } = contents;
-    if (typeof head !== 'string' || typeof base !== 'string' || head.startsWith('﻿') || base.startsWith('﻿')) return false;
+    if (typeof head !== 'string' || typeof base !== 'string' || head.startsWith('\uFEFF') || base.startsWith('\uFEFF')) return false;
     const h = JSON.parse(head);
     const b = JSON.parse(base);
     if (!isPlainObject(h) || !isPlainObject(b)) return false;
@@ -134,6 +167,14 @@ function scriptsOnlyManifest(file, contents) {
     const hs = h.scripts; const bs = b.scripts;
     if (!stringScripts(hs) || !stringScripts(bs)) return false;
     for (const k of INSTALL_SCRIPTS) if (Object.hasOwn(hs, k) !== Object.hasOwn(bs, k) || hs[k] !== bs[k]) return false;
+    // No script an install can reach, in either version, was added, removed or changed.
+    const names = [...new Set([...Object.keys(hs), ...Object.keys(bs)])];
+    const reachHead = installReachable(hs, names);
+    const reachBase = installReachable(bs, names);
+    for (const k of names) {
+      const changed = Object.hasOwn(hs, k) !== Object.hasOwn(bs, k) || hs[k] !== bs[k];
+      if (changed && (!reachHead || !reachBase || reachHead.has(k) || reachBase.has(k))) return false;
+    }
     for (const [k, v] of Object.entries(hs)) if ((!Object.hasOwn(bs, k) || bs[k] !== v) && INSTALL_COMMAND.test(v)) return false;
     return true;
   } catch { return false; }
