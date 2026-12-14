@@ -1604,9 +1604,10 @@ test('#34: a changed or added script that installs something is a dependency cha
   // A script that already installed something and did not change is not held for it.
   const npxBase = withScripts({ e2e: 'npx playwright test' });
   passed(pj(), both(withScripts({ e2e: 'npx playwright test', test: 'node --test b.test.js' }), npxBase));
-  // Ordinary commands that only look alike are not held.
+  // Ordinary commands, and runs of this file's own scripts, are not held.
+  const own = { 'build:ci': 'vite build', lint: 'eslint .' };
   for (const cmd of ['node --test lib/ci-budgets.test.js', 'npm test', 'npm run build:ci', 'npm run lint -- --fix', 'vitest run', 'node scripts/install-notes.js']) {
-    passed(pj(), both(withScripts({ test: cmd })), cmd);
+    passed(pj(), both(withScripts({ ...own, test: cmd }), withScripts(own)), cmd);
   }
 });
 
@@ -1833,4 +1834,40 @@ test('#34: ordinary script edits in the served repos still pass; their cross-pac
   passed(pj(), both(edit(goals, 'test', `${goals.scripts.test} --test-reporter=spec`), goalsBase), '2026 test');
   passed(pj(), both(edit(goals, 'evals', 'node tests/evals/run.mjs --all'), goalsBase), '2026 evals');
   held(pj(), both(edit(goals, 'lint', `${goals.scripts.lint} && npm run check:clean`), goalsBase), 'package.json', '2026 lint (another package)');
+});
+
+test('#34 (third Codex P2 on #35): any package-manager or installer word holds, except a strict run of this file\'s own script', () => {
+  const s = (scripts) => text({ ...PJ, scripts });
+  const own = { build: 'tsc', lint: 'eslint .', 'test:unit': 'vitest' };
+  const hold = (test, msg, extra = {}) => held(pj(), both(s({ ...own, ...extra, test }), s({ ...own, ...extra, test: 'node --test' })), 'package.json', msg);
+  const pass = (test, msg, extra = {}) => passed(pj(), both(s({ ...own, ...extra, test }), s({ ...own, ...extra, test: 'node --test' })), msg);
+  // Codex's case: bare yarn with a flag installs.
+  hold('yarn --frozen-lockfile && node --test', 'yarn --frozen-lockfile');
+  // Every manager or installer word, bare and with flags.
+  for (const word of ['npm', 'npx', 'pnpm', 'pnpx', 'yarn', 'yarnpkg', 'bun', 'bunx', 'corepack', 'pip', 'pip3', 'pip3.12', 'pipx', 'pip-sync', 'ensurepip', 'easy_install',
+    'uv', 'uvx', 'poetry', 'pdm', 'conda', 'mamba', 'micromamba', 'pixi', 'gem', 'bundle', 'bundler', 'cargo', 'rustup', 'brew', 'deno', 'go', 'apt', 'apt-get', 'apk',
+    'dnf', 'yum', 'zypper', 'pacman', 'choco', 'winget', 'scoop', 'composer', 'nix', 'nix-env', 'nvm', 'fnm', 'volta', 'asdf', 'mise', 'patch-package', 'install', 'curl', 'wget', 'aria2c']) {
+    hold(word, `bare ${word}`);
+    hold(`${word} --some-flag x && node --test`, `${word} with flags`);
+    hold(`node --test && ${word}`, `${word} after another command`);
+  }
+  // Spelled another way: upper case, a path, a Windows shim, a quote inside or around it, a backslash.
+  for (const v of ['NPM ci', 'NPM run build', 'Yarn build', 'Yarn', 'node_modules/.bin/yarn', '/usr/bin/npm ci', 'npm.cmd ci', 'n""px foo', 'npm"i" x', "'yarn' --frozen-lockfile", 'ya\\rn', 'npx@latest x', 'playwright install']) hold(v, v);
+  // The allowed forms: only running a script of this file.
+  for (const v of ['npm run build', 'npm run-script build', 'pnpm run build', 'yarn run build', 'yarnpkg run build', 'bun run build', 'npm test', 'npm t', 'npm tst', 'npm start',
+    'npm stop', 'npm restart', 'yarn build', 'yarnpkg lint', 'pnpm lint', 'npm run test:unit -- --run --passWithNoTests && npm run lint', 'npm run "build"', 'npm run build; npm run lint',
+    '(npm run build) || npm run lint', 'npm run build | tee out', 'node --run build']) pass(v, v);
+  // An allowed form followed by an install, or with anything else in it, is held.
+  for (const v of ['npm run build && npm ci', 'npm run build && yarn', 'npm run build -- && npx x', 'npm run build -- npm ci', 'npm run missing', 'yarn missing', 'pnpm missing',
+    'npm run --silent build', 'npm --silent run build', 'npm run build --registry=x', 'npm run build > out.txt', 'npm run', 'npm rum build', 'npm test --x', 'bun build', 'bun test',
+    'npm run build 2>&1']) hold(v, v);
+  // `yarn <name>` / `pnpm <name>` where the name is also one of their own commands runs the command: held.
+  for (const name of ['install', 'add', 'import', 'audit', 'dlx', 'exec', 'up', 'link', 'node', 'x']) {
+    held(pj(), both(s({ ...own, [name]: 'tsc', test: `yarn ${name}` }), s({ ...own, [name]: 'tsc', test: 'node --test' })), 'package.json', `yarn ${name}`);
+    held(pj(), both(s({ ...own, [name]: 'tsc', test: `pnpm ${name}` }), s({ ...own, [name]: 'tsc', test: 'node --test' })), 'package.json', `pnpm ${name}`);
+  }
+  // Words that only contain a manager name are not it.
+  for (const v of ['node scripts/npm-audit-report.js', 'run-s build lint', 'npm-run-all build lint', 'node scripts/install-notes.js', 'vite --port 5173', 'echo gopher']) pass(v, v);
+  // The same holds for a script the changed one runs: an unchanged `yarn --frozen-lockfile` reached through `npm run`.
+  hold('npm run setup', 'reaches bare yarn', { setup: 'yarn --frozen-lockfile' });
 });

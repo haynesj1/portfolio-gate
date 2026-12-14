@@ -114,24 +114,46 @@ jobs:
               const PACKAGE_JSON = /(^|\/)package\.json$/;
               // Scripts npm runs on `npm install` / `npm ci`: never passed, however they change.
               const INSTALL_SCRIPTS = ['preinstall', 'install', 'postinstall', 'prepublish', 'preprepare', 'prepare', 'postprepare', 'dependencies'];
-              // A script value that installs something at run time (case-insensitive). The issue's list, widened: a package manager
-              // with an install-like subcommand anywhere after it on the same command (flags such as `--prefix app` in between),
-              // bare `yarn`, other ecosystems' installers and the usual downloaders.
-              const INSTALL_COMMAND = new RegExp([
-                String.raw`\bnpm\b[^;&|\n]*?\s(?:i|in|ins|inst|insta|instal|install|isntall|add|ci|clean-install|ic|install-clean|isntall-clean|it|cit|install-test|install-ci-test|exec|x|update|up|upgrade|udpate|rebuild|rb|link|ln)\b`,
-                String.raw`\bnpx\b`,
-                String.raw`\bpnpm\b[^;&|\n]*?\s(?:i|install|add|dlx|exec|x|update|up|upgrade|rebuild|link|ln|fetch|import)\b`,
-                String.raw`\bpnpx\b`,
-                String.raw`\byarn\b[^;&|\n]*?\s(?:add|install|dlx|up|upgrade|upgrade-interactive|link|global)\b`,
-                String.raw`\byarn\s*(?:$|[;&|)])`,
-                String.raw`\bbunx\b`,
-                String.raw`\bbun\b[^;&|\n]*?\s(?:i|install|add|x|update|link)\b`,
-                String.raw`\bcorepack\b`,
-                String.raw`\bpip[0-9.]*\s+install\b`, String.raw`\b-m\s+pip\b`,
-                String.raw`\buv\s+(?:add|pip|tool|sync)\b`, String.raw`\buv\b[^;&|\n]*?\s--with\b`, String.raw`\buvx\b`, String.raw`\bpipx\b`,
-                String.raw`\b(?:gem|cargo|brew|deno)\s+install\b`, String.raw`\bgo\s+(?:install|get)\b`, String.raw`\bapt(?:-get)?\s+install\b`,
-                String.raw`\bcurl\b`, String.raw`\bwget\b`,
-              ].join('|'), 'i');
+              // A script value that may install something (Codex P2s on #35: a list of install spellings always misses one, such as
+              // `yarn --frozen-lockfile`). So it is inverted: any package manager, installer or downloader named as a whole word
+              // (case-insensitive; `.` and `/` separate words, so `npm.cmd` and `node_modules/.bin/yarn` count) holds the script,
+              // except where that word does nothing but run a script of this same file, read strictly (no flags in between):
+              //   - `npm`, `pnpm`, `yarn`, `yarnpkg` or `bun`, then `run` or `run-script`, then the name of a script in the file;
+              //   - `npm test`, `npm t`, `npm tst`, `npm start`, `npm stop`, `npm restart`;
+              //   - `yarn`, `yarnpkg` or `pnpm`, then the name of a script in the file that is not one of their own commands
+              //     (MANAGER_COMMANDS; a name on that list is held).
+              // After the script name only arguments for the script may follow (` -- …`), up to the end of that command (`&&`, `;`,
+              // `|`, `)` or the end). The forms match lower-case words only, so `NPM run build` holds. Anything else holds.
+              const MANAGER_WORDS = ['npm', 'npx', 'pnpm', 'pnpx', 'yarn', 'yarnpkg', 'bun', 'bunx', 'corepack', 'pip', 'pip[0-9][0-9.]*', 'pipx',
+                'pip-sync', 'ensurepip', 'easy_install', 'uv', 'uvx', 'poetry', 'pdm', 'conda', 'mamba', 'micromamba', 'pixi', 'gem', 'bundle', 'bundler',
+                'cargo', 'rustup', 'brew', 'deno', 'go', 'apt', 'apt-get', 'apk', 'dnf', 'yum', 'zypper', 'pacman', 'choco', 'winget', 'scoop',
+                'composer', 'nix', 'nix-env', 'nvm', 'fnm', 'volta', 'asdf', 'mise', 'patch-package', 'install', 'curl', 'wget', 'aria2c'];
+              const MANAGER_WORD = new RegExp(`(?<![A-Za-z0-9_-])(?:${MANAGER_WORDS.join('|')})(?![A-Za-z0-9_-])`, 'gi');
+              // yarn's (classic and berry) and pnpm's own commands: `yarn <one of these>` never runs a script of that name.
+              const MANAGER_COMMANDS = new Set(('add audit autoclean bin cache check config constraints create dedupe deploy dlx doctor env exec explain fetch '
+                + 'generate-lock-entry global help i import info init install licenses link list ls login logout node npm outdated owner pack patch '
+                + 'patch-commit plugin policies prune publish rb rebuild remove rm root run run-script sdks search server set setup stage store tag team '
+                + 'unlink unplug up update upgrade upgrade-interactive version versions why workspace workspaces x').split(' '));
+              const SCRIPT_TAIL = String.raw`(?:\s+--(?=\s|$)[^;&|)]*)?\s*(?:$|[;&|)])`;
+              const RUNS_SCRIPT = new RegExp(String.raw`^\s+(?:run|run-script)\s+(["']?)([^\s"';&|)]+)\1` + SCRIPT_TAIL);
+              const NPM_ALIAS = new RegExp(String.raw`^\s+(?:test|t|tst|start|stop|restart)` + SCRIPT_TAIL);
+              const BARE_SCRIPT = new RegExp(String.raw`^\s+(["']?)([^\s"';&|)-][^\s"';&|)]*)\1` + SCRIPT_TAIL);
+              function onlyRunsScript(word, rest, scripts) {
+                const named = (m) => !!m && Object.hasOwn(scripts, m[2]);
+                if (['npm', 'pnpm', 'yarn', 'yarnpkg', 'bun'].includes(word) && named(RUNS_SCRIPT.exec(rest))) return true;
+                if (word === 'npm' && NPM_ALIAS.test(rest)) return true;
+                if (['yarn', 'yarnpkg', 'pnpm'].includes(word)) { const m = BARE_SCRIPT.exec(rest); if (named(m) && !MANAGER_COMMANDS.has(m[2])) return true; }
+                return false;
+              }
+              // scripts: the version the value is from (the head). True when the value may install something.
+              function mayInstall(value, scripts) {
+                for (const v of [value, value.replace(/["'\\]/g, '')]) {
+                  for (const m of v.matchAll(MANAGER_WORD)) {
+                    if (!onlyRunsScript(m[0], v.slice(m.index + m[0].length), scripts)) return true;
+                  }
+                }
+                return false;
+              }
               // Deep equality of two values from JSON.parse.
               function sameJson(a, b) {
                 if (a === b) return true;
@@ -186,7 +208,6 @@ jobs:
                 }
                 return reached;
               }
-              const installs = (value) => INSTALL_COMMAND.test(value) || INSTALL_COMMAND.test(unquote(value));
               const stringScripts = (s) => isPlainObject(s) && Object.values(s).every((v) => typeof v === 'string');
               // file: the PR's file entry. contents: { head, base }, the decoded text at the head SHA and the merge base (null
               // where a read failed). True only when every rule above holds; false for anything else, an exception included.
@@ -224,7 +245,7 @@ jobs:
                     if (!reachHead || !reachBase || reachHead.has(k) || reachBase.has(k)) return false;
                     if (!Object.hasOwn(hs, k)) continue;
                     const runs = reach(hs, [k], names);
-                    if (!runs || [...runs].some((n) => Object.hasOwn(hs, n) && installs(hs[n]))) return false;
+                    if (!runs || [...runs].some((n) => Object.hasOwn(hs, n) && mayInstall(hs[n], hs))) return false;
                   }
                   return true;
                 } catch { return false; }
