@@ -1020,7 +1020,8 @@ const DOCS = [{ filename: 'README.md', status: 'modified', patch: '+x', addition
 const markPr = (extra = {}) => harness({ headRef: 'claude/7', ops: 'agent_safe: true\n', files: DOCS, comments: [codexComment('H')], runs: [run('H', '2026-11-06T09:00:00Z')],
   issue: { number: 7, state: 'open', labels: [{ name: 'ready' }], body: 'Builds the page.' }, ...extra });
 const WAIT43 = 'risk:normal: waiting for human-approved — ';
-const pivotalEvent = (event) => ({ event, label: { name: 'pivotal' }, actor: { login: OWNER }, created_at: '2026-11-06T08:00:00Z' });
+// From the cut-over on (gate.FIXED_LIST_LABEL_SINCE) unless a time is given.
+const pivotalEvent = (event, at = '2026-12-21T08:00:00Z') => ({ event, label: { name: 'pivotal' }, actor: { login: OWNER }, created_at: at });
 
 test('workflow: an unmarked linked issue changes nothing; its history is read and the summary says so (#43)', async () => {
   const h = markPr({ issueEvents: [{ event: 'labeled', label: { name: 'ready' } }] });
@@ -1057,7 +1058,21 @@ test('workflow: a linked issue labelled pivotal holds a docs PR for human-approv
   assert.equal(approved.gate().state, 'success');
 });
 
-test('workflow: taking pivotal off the issue does not clear the mark (#43)', async () => {
+test('workflow: an old-meaning pivotal label (before the cut-over) is cleared by taking it off; still on, it marks (#43)', async () => {
+  const removed = markPr({ issueEvents: [pivotalEvent('labeled', '2026-11-06T08:00:00Z'), pivotalEvent('unlabeled', '2026-12-21T09:00:00Z')] });
+  await removed.run();
+  assert.deepEqual([removed.gate().state, removed.added], ['success', ['risk:low']]);
+  assert.ok(removed.summary.includes('fixed list: none on linked issue #7'), removed.summary.join('\n'));
+  const stillOn = markPr({ issue: { number: 7, state: 'open', labels: [{ name: 'pivotal' }], body: '' }, issueEvents: [pivotalEvent('labeled', '2026-11-06T08:00:00Z')] });
+  await stillOn.run();
+  assert.equal(stillOn.gate().description, `${WAIT43}fixed list: linked issue #7`);
+  // an event with no readable time counts
+  const noTime = markPr({ issueEvents: [pivotalEvent('labeled', undefined), pivotalEvent('unlabeled')].map((e, i) => (i === 0 ? { ...e, created_at: null } : e)) });
+  await noTime.run();
+  assert.equal(noTime.gate().description, `${WAIT43}fixed list: linked issue #7`);
+});
+
+test('workflow: taking pivotal off the issue does not clear a mark given from the cut-over on (#43)', async () => {
   const h = markPr({ issueEvents: [pivotalEvent('labeled'), pivotalEvent('unlabeled')] });
   await h.run();
   assert.deepEqual([h.gate().state, h.gate().description], ['pending', `${WAIT43}fixed list: linked issue #7`]);

@@ -2099,6 +2099,26 @@ test('#43: a Fixed list line inside a closed fenced block or a closed HTML comme
   assert.deepEqual(g.fixedListItems('```\nFixed list: L6\n~~~'), ['L6']);
 });
 
+test('#43: the label history counts only from the cut-over, and fails closed', () => {
+  assert.equal(g.FIXED_LIST_LABEL_SINCE, '2026-12-20T00:00:00Z');
+  const ev = (event, at, name = 'pivotal') => ({ event, label: { name }, created_at: at });
+  // labelled before the cut-over (old meaning: a screen), removed since: not marked
+  assert.equal(g.labelledSinceCutOver([ev('labeled', '2026-11-06T08:00:00Z'), ev('unlabeled', '2026-12-21T08:00:00Z')]), false);
+  assert.equal(g.fixedListMark(readIssue({ pivotalEver: false })).marked, false);
+  // the same label still on the issue: marked, whenever it was added
+  assert.equal(g.fixedListMark(readIssue({ labels: ['pivotal'], pivotalEver: false })).marked, true);
+  // labelled at or after the cut-over, then removed: marked
+  for (const at of ['2026-12-20T00:00:00Z', '2026-12-21T08:00:00Z']) assert.equal(g.labelledSinceCutOver([ev('labeled', at), ev('unlabeled', '2026-12-22T08:00:00Z')]), true, at);
+  assert.equal(g.labelledSinceCutOver([ev('labeled', '2026-12-21T08:00:00Z', 'Pivotal')]), true);
+  // an event with no readable time: marked
+  for (const at of [undefined, null, '', 'yesterday']) assert.equal(g.labelledSinceCutOver([ev('labeled', at)]), true, String(at));
+  // other labels and other events do not count; a history that is not a list is unreadable
+  assert.equal(g.labelledSinceCutOver([ev('labeled', '2026-12-21T08:00:00Z', 'ready'), ev('unlabeled', '2026-12-21T08:00:00Z'), ev('labeled', undefined, 'ready')]), false);
+  assert.equal(g.labelledSinceCutOver([]), false);
+  for (const x of [null, undefined, {}, 'x']) assert.equal(g.labelledSinceCutOver(x), null, String(x));
+  assert.equal(g.fixedListMark(readIssue({ pivotalEver: g.labelledSinceCutOver(null) })).marked, true);
+});
+
 test('#43: the label is compared case-insensitively', () => {
   for (const name of ['pivotal', 'Pivotal', 'PIVOTAL']) assert.equal(g.isFixedListLabel(name), true, name);
   for (const name of [null, undefined, '', 'pivotal-x', ' pivotal', 7]) assert.equal(g.isFixedListLabel(name), false, String(name));

@@ -90,12 +90,13 @@ __GATE_JS__
                   }
                 } catch (e) { core.info(`linked issue #${issueNumber} not readable: ${e.status || e.message}`); fixedListIssue = { number: issueNumber, read: false }; }
               }
-              // Whether the issue ever carried `pivotal`, from its event history: only when it shows no mark now.
+              // Whether the issue carried `pivotal` at any time since the cut-over (gate.FIXED_LIST_LABEL_SINCE), from its event
+              // history: only when it shows no mark now.
               // A failed read leaves pivotalEver null, which marks the PR.
               if (gate.needsLabelHistory(fixedListIssue)) {
                 try {
                   const events = await github.paginate(github.rest.issues.listEvents, { owner, repo, issue_number: issueNumber, per_page: 100 });
-                  if (Array.isArray(events)) fixedListIssue.pivotalEver = events.some((e) => e?.event === 'labeled' && gate.isFixedListLabel(e.label?.name));
+                  fixedListIssue.pivotalEver = gate.labelledSinceCutOver(events);
                 } catch (e) { core.info(`events of linked issue #${issueNumber} not readable: ${e.status || e.message}`); }
               }
               const issue = policy?.agentSafe ? linked : null;

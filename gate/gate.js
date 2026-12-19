@@ -322,9 +322,10 @@ const touchesPivotal = (files, policy) => (files || []).flatMap(pathsOf).some((n
 //   null or undefined: the PR names no linked issue, or the number is a pull request: no mark;
 //   { number, read: false }: the issue could not be read (a 404 included): marked;
 //   { number, read: true, labels, body, pivotalEver }: pivotalEver is true when the issue's event history has a
-//     `labeled` event for `pivotal` (whoever added it, removed since or not), false when it has none, and null when
-//     the history could not be read (marked) or was not read because the issue already shows the mark.
-// Marked when the issue carries `pivotal` now, ever carried it, has a `Fixed list:` line naming at least one id
+//     `labeled` event for `pivotal` at or after FIXED_LIST_LABEL_SINCE (whoever added it, removed since or not;
+//     labelledSinceCutOver), false when it has none, and null when the history could not be read (marked) or was
+//     not read because the issue already shows the mark.
+// Marked when the issue carries `pivotal` now, carried it at any time since the cut-over, has a `Fixed list:` line naming at least one id
 // `L<n>`, or could not be read. A `Fixed list:` line naming no id (such as `Fixed list: none`) marks nothing.
 // Returns { marked, why, items }.
 const FIXED_LIST_LABEL = 'pivotal';
@@ -373,6 +374,19 @@ function fixedListMark(linked) {
   if (items.length || labels.some(isFixedListLabel) || linked.pivotalEver === true) return { marked: true, why: `fixed list${named}: linked issue #${n}`, items };
   if (linked.pivotalEver !== false) return { marked: true, why: `fixed list: label history of linked issue #${n} not readable`, items };
   return none;
+}
+// The cut-over of the label's meaning. Before it, `pivotal` meant "a screen the owner sees first" (decision 0017);
+// from it, "an item of the fixed list" (decision 0026, answer 6a; issue #43). So the history counts only `labeled`
+// events at or after this time: an issue labelled in the old sense is cleared by taking the label off, while a label
+// added from the cut-over on cannot be escaped by removing it. A label the issue carries now always marks, whenever
+// it was added (fixedListMark reads the labels directly).
+const FIXED_LIST_LABEL_SINCE = '2026-12-20T00:00:00Z';
+// From the issue's events (issues.listEvents): true when one is a `labeled` event for the label at or after the
+// cut-over, or one with no readable time (fail closed); false when none is; null when the list is not a list.
+function labelledSinceCutOver(events) {
+  if (!Array.isArray(events)) return null;
+  const since = Date.parse(FIXED_LIST_LABEL_SINCE);
+  return events.some((e) => e?.event === 'labeled' && isFixedListLabel(e.label?.name) && !(Date.parse(e.created_at) < since));
 }
 // Does the workflow still need the issue's event history to decide? Only when the issue it read shows no mark.
 const needsLabelHistory = (linked) => isPlainObject(linked) && linked.read === true && Array.isArray(linked.labels)
@@ -1144,4 +1158,4 @@ function decide(input) {
   return { risk, reasons, agentWhy, review, secondReview: second, overridden, approved, carried, check, ruling: ruling?.result ?? null, settled, state, description };
 }
 
-module.exports = { scriptsOnlyManifest, manifestReadPlan, specPathOf, specApproved, touchesPivotal, fixedListMark, fixedListItems, needsLabelHistory, FIXED_LIST_LABEL, isFixedListLabel, checkVerdict, rulingVerdict, rulingCovers, markerLine, VERDICT_MARKERS, CHECKABLE_REASONS, approvedListError, approvedCopyPlan, approvedCopy, decodeContent, copyHash, ACTIONS_BOT, codexFindingsAnswered, secondReview, pathsOf, countTestLines, countPrTestLines, REMOVED_TEST_LINE, parseOpsPolicy, globToRegExp, linkedIssue, agentSafe, classify, classifyFile, isPatchBump, verdictFor, reviewState, humanApproved, reviewOverridden, approvalEvent, updateChain, carryCandidate, patchDiff, diffHeaders, headDiff, carriedApproval, UNREADABLE, carriedNote, decide };
+module.exports = { scriptsOnlyManifest, manifestReadPlan, specPathOf, specApproved, touchesPivotal, fixedListMark, fixedListItems, needsLabelHistory, FIXED_LIST_LABEL, FIXED_LIST_LABEL_SINCE, labelledSinceCutOver, isFixedListLabel, checkVerdict, rulingVerdict, rulingCovers, markerLine, VERDICT_MARKERS, CHECKABLE_REASONS, approvedListError, approvedCopyPlan, approvedCopy, decodeContent, copyHash, ACTIONS_BOT, codexFindingsAnswered, secondReview, pathsOf, countTestLines, countPrTestLines, REMOVED_TEST_LINE, parseOpsPolicy, globToRegExp, linkedIssue, agentSafe, classify, classifyFile, isPatchBump, verdictFor, reviewState, humanApproved, reviewOverridden, approvalEvent, updateChain, carryCandidate, patchDiff, diffHeaders, headDiff, carriedApproval, UNREADABLE, carriedNote, decide };
