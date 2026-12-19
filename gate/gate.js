@@ -829,8 +829,9 @@ function rulingCovers({ feedback, headSha }, at) {
 // both (a) when THIS PR adopted its head commit, i.e. the earliest pr-gate run
 // GitHub recorded for this PR and head SHA (run records can't be forged, and
 // unlike commit statuses they are tied to the PR), and (b) the latest force
-// push. Any new push needs a new approval; re-adding the label after a force
-// push restores it.
+// push. Any new push needs a new approval (except an update from the base
+// branch that leaves the PR's own diff unchanged: carriedApproval, below);
+// re-adding the label after a force push restores it.
 function ownerLabelled(name, { labels, labelEvents, owner, headAdoptedAt, forcePushTimes = [] }) {
   if (!labels.includes(name) || !headAdoptedAt) return false;
   const threshold = [headAdoptedAt, ...forcePushTimes].sort().at(-1);
@@ -843,13 +844,118 @@ const humanApproved = (input) => ownerLabelled('human-approved', input);
 // It does not replace approval for risk:normal PRs.
 const reviewOverridden = (input) => ownerLabelled('review:override', input);
 
+// An approval survives an update from the base branch (portfolio-ops decision 0026, Part 3, S2;
+// issue #41). When the head changed after the approval only by merges of the base branch, and the
+// pull request's own diff is byte-identical, the approval given at the earlier head A stands. The
+// workflow (gate.template.yml) reads the evidence; these functions decide. Every rule fails closed:
+// a failed read, a missing piece or any doubt keeps "approval predates this commit". Only
+// human-approved is carried, never review:override.
+const isSha = (s) => typeof s === 'string' && /^[0-9a-f]{40,64}$/.test(s);
+const MAX_UPDATES = 10; // merges walked back from the head
+const PR_COMMITS_LIMIT = 250; // pulls.listCommits returns at most 250 commits: a full list may be cut off
+const COMPARE_FILES_LIMIT = 300; // a compare lists at most 300 files: a full list may be cut off
+
+// The owner's approval: the last `labeled` human-approved event, by the owner directly (not via an
+// app), with a readable time, while the label is on the PR. null otherwise.
+function approvalEvent({ labels, labelEvents, owner }) {
+  if (!(labels || []).includes('human-approved')) return null;
+  const last = (labelEvents || []).filter((e) => e.event === 'labeled' && e.label === 'human-approved').at(-1);
+  return last && last.actor === owner && !last.viaApp && Number.isFinite(timeOf(last.at)) ? last : null;
+}
+
+// The updates from the head back, nearest first: [{ sha, first, other }]. Each is a commit of this PR
+// with exactly two parents: the first a commit of this PR (the branch side), the other not one (it
+// must come from the base; the workflow proves it is on the base branch). The walk follows first
+// parents and stops at the first commit that is not such a merge, or after MAX_UPDATES. A head that
+// is not a SHA, or a commit list that may be cut off, gives none. `commits`: [{ sha, parents: [sha] }].
+function updateChain({ headSha, commits }) {
+  if (!isSha(headSha) || !Array.isArray(commits) || commits.length >= PR_COMMITS_LIMIT) return [];
+  const bySha = new Map(commits.map((c) => [c?.sha, c]));
+  const chain = [];
+  let cur = headSha;
+  while (chain.length < MAX_UPDATES) {
+    const p = bySha.get(cur)?.parents;
+    if (!Array.isArray(p) || p.length !== 2 || !p.every(isSha) || !bySha.has(p[0]) || bySha.has(p[1])) break;
+    chain.push({ sha: cur, first: p[0], other: p[1] });
+    cur = p[0];
+  }
+  return chain;
+}
+
+// The earlier head the approval was given at: the nearest first parent in the chain that this PR
+// adopted (its earliest pr-gate run, as for headAdoptedAt) before the approval. `adoptions`: Map of
+// SHA -> adoption time (absent: never this PR's head). An unreadable time stops the search.
+// Returns { index, from, adoptedAt } (index: the last merge between it and the head) or null.
+function carryCandidate({ chain, adoptions, approvedAt }) {
+  const at = timeOf(approvedAt);
+  if (!Number.isFinite(at)) return null;
+  for (let i = 0; i < (chain || []).length; i++) {
+    const a = adoptions?.get(chain[i].first);
+    if (a === undefined || a === null) continue;
+    const t = timeOf(a);
+    if (!Number.isFinite(t)) return null;
+    if (t < at) return { index: i, from: chain[i].first, adoptedAt: a };
+  }
+  return null;
+}
+
+// A pull request's own diff from a compare (merge base ... commit), for an exact comparison: per
+// file, sorted by name, [filename, previous filename, status, patch]. null when it may be incomplete:
+// no file list, COMPARE_FILES_LIMIT files or more, a file with no patch (binary, too large, mode
+// only) unless it is a rename with no change at all, or a patch whose +/- lines do not add up to the
+// file's additions and deletions (a cut patch).
+function patchDiff(data) {
+  const files = data?.files;
+  if (!Array.isArray(files) || files.length >= COMPARE_FILES_LIMIT) return null;
+  const out = [];
+  for (const f of files) {
+    if (typeof f?.filename !== 'string' || typeof f.status !== 'string') return null;
+    const pureRename = f.status === 'renamed' && f.changes === 0 && f.additions === 0 && f.deletions === 0 && !f.patch;
+    if (!pureRename) {
+      if (typeof f.patch !== 'string' || !f.patch) return null;
+      const lines = f.patch.split('\n');
+      if (lines.filter((l) => l.startsWith('+')).length !== f.additions || lines.filter((l) => l.startsWith('-')).length !== f.deletions) return null;
+    }
+    out.push([f.filename, f.previous_filename ?? null, f.status, pureRename ? '' : f.patch]);
+  }
+  return out.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+}
+
+// Does the approval given at an earlier head carry to this head? `input.carry`, read by the workflow:
+// { from, adoptedAt, approvedAt, merges: [{ sha, first, other, otherOnBase }], before, after, baseRef }
+// (before and after: patchDiff at `from` and at the head, both against the base branch tip). Only when
+// the approval is not already valid for the head, and all of these hold:
+// (a) the owner's direct approval is later than `from` was adopted, and no force push came after that;
+// (b) the merges run unbroken from the head back to `from`, and each one's other parent is on the
+//     base branch (otherOnBase: the workflow's compare said so);
+// (c) the PR's own diff is identical at `from` and at the head.
+// Returns { from, baseRef } or null.
+function carriedApproval(input) {
+  const c = input.carry;
+  if (!c || humanApproved(input)) return null;
+  const ev = approvalEvent(input);
+  if (!ev || ev.at !== c.approvedAt || !isSha(c.from) || typeof c.baseRef !== 'string' || !c.baseRef) return null;
+  const adopted = timeOf(c.adoptedAt);
+  if (!Number.isFinite(adopted) || !(adopted < timeOf(ev.at))) return null;
+  if (!(input.forcePushTimes || []).every((t) => Number.isFinite(timeOf(t)) && timeOf(t) < adopted)) return null;
+  const m = c.merges;
+  if (!Array.isArray(m) || !m.length || m.length > MAX_UPDATES || m[0]?.sha !== input.headSha || m.at(-1)?.first !== c.from) return null;
+  for (let i = 0; i < m.length; i++) {
+    if (![m[i].sha, m[i].first, m[i].other].every(isSha) || m[i].otherOnBase !== true) return null;
+    if (i + 1 < m.length && m[i].first !== m[i + 1].sha) return null;
+  }
+  if (!c.before || !c.after || JSON.stringify(c.before) !== JSON.stringify(c.after)) return null;
+  return { from: c.from, baseRef: c.baseRef };
+}
+// The status reason for a carried approval.
+const carriedNote = (carried) => `approved at ${carried.from.slice(0, 7)}, since then only updates from ${carried.baseRef}`;
+
 // GitHub caps a status description at 140 characters. The fixed text is never
 // cut: the reason is shortened to fit, ending with an ellipsis. A long path is
 // shortened from the left so the file name survives.
 const DESCRIPTION_MAX = 140;
-function withReason(fixed, why) {
-  if (!why) return fixed;
-  const room = DESCRIPTION_MAX - fixed.length - ' \u2014 '.length;
+function fitReason(why, room) {
+  if (!why) return '';
   let reason = String(why).replace(/\s+/g, ' ');
   if (reason.length > room) {
     const m = /^(.*?)(\S*\/\S*)$/.exec(reason);
@@ -858,7 +964,21 @@ function withReason(fixed, why) {
       reason = m[1] + '\u2026' + m[2].slice(-keep);
     } else reason = room > 1 ? reason.slice(0, room - 1) + '\u2026' : '';
   }
-  return reason ? `${fixed} \u2014 ${reason}` : fixed;
+  return reason;
+}
+// `note` (a carried approval, S2) follows the reason after "; ", and is never cut while it fits
+// with the fixed text: the reason is shortened first. The reason stays first, so a reader that
+// groups by the reason's start (portfolio-ops lib/approvals-week.js) still finds it.
+function withReason(fixed, why, note = null) {
+  const sep = ' \u2014 ';
+  if (note && fixed.length + sep.length + note.length <= DESCRIPTION_MAX) {
+    const tail = `; ${note}`;
+    const reason = fitReason(why, DESCRIPTION_MAX - fixed.length - sep.length - tail.length);
+    return reason ? `${fixed}${sep}${reason}${tail}` : `${fixed}${sep}${note}`;
+  }
+  if (note) return withReason(fixed, note);
+  const reason = fitReason(why, DESCRIPTION_MAX - fixed.length - sep.length);
+  return reason ? `${fixed}${sep}${reason}` : fixed;
 }
 
 function decide(input) {
@@ -876,7 +996,10 @@ function decide(input) {
   const answered = review === 'answered';
   const waitsForOwner = risk === 'normal' || risk === 'checked';
   const settled = answered && covers && waitsForOwner;
-  const approved = humanApproved(input);
+  // An approval of this head, or one carried from an earlier head over updates from the base (S2).
+  const carried = humanApproved(input) ? null : carriedApproval(input);
+  const approved = humanApproved(input) || !!carried;
+  const carriedWhy = carried ? carriedNote(carried) : null;
   const second = secondReview(input);
   const check = risk === 'checked' ? checkVerdict(input) : null;
   // The rules that put the PR in risk:checked, for the status description.
@@ -901,21 +1024,22 @@ function decide(input) {
     // review must be clean (clear, overridden by the owner, or answered findings
     // settled by a ruling) and the check of this commit must have passed.
     const C = 'risk:checked: ';
-    if (approved) { state = 'success'; description = C + (overridden ? 'human-approved; review findings overridden by owner' : 'human-approved and reviewed'); }
+    let note = null;
+    if (approved) { state = 'success'; description = C + (overridden ? 'human-approved; review findings overridden by owner' : 'human-approved and reviewed'); note = carriedWhy; }
     else if (answered && !settled) { state = 'pending'; description = C + 'waiting for human-approved — reviewer findings answered, not resolved'; }
     else if (check === 'pass') { state = 'success'; description = C + (overridden ? 'check passed; review findings overridden by owner' : settled ? 'check passed; no reviewer finding stands' : 'check passed and reviewed'); }
     else if (check === 'fail') { state = 'pending'; description = C + 'check found gaps'; }
     else if (check === 'unclear') { state = 'pending'; description = C + 'check unclear; waiting for human-approved'; }
     else { state = 'pending'; description = C + 'waiting for the check of this commit'; }
-    description = withReason(description, checkedWhy);
+    description = withReason(description, checkedWhy, note);
   }
   // Only risk:normal reaches here with `answered`; a settled ruling means the
   // PR waits for human-approved on its tier alone.
-  else if (approved) { state = 'success'; description = overridden ? 'human-approved; review findings overridden by owner' : answered && !settled ? 'human-approved; reviewer findings answered, not resolved' : 'human-approved and reviewed'; }
+  else if (approved) { state = 'success'; description = withReason(overridden ? 'human-approved; review findings overridden by owner' : answered && !settled ? 'human-approved; reviewer findings answered, not resolved' : 'human-approved and reviewed', carried ? agentWhy : null, carriedWhy); }
   else if (input.labels.includes('human-approved')) { state = 'pending'; description = withReason('risk:normal: approval predates this commit; remove and re-add human-approved', agentWhy); }
   else if (answered && !settled) { state = 'pending'; description = withReason('risk:normal: waiting for human-approved — reviewer findings answered, not resolved', agentWhy); }
   else { state = 'pending'; description = withReason('risk:normal: waiting for human-approved', agentWhy); }
-  return { risk, reasons, agentWhy, review, secondReview: second, overridden, approved, check, ruling: ruling?.result ?? null, settled, state, description };
+  return { risk, reasons, agentWhy, review, secondReview: second, overridden, approved, carried, check, ruling: ruling?.result ?? null, settled, state, description };
 }
 
-module.exports = { scriptsOnlyManifest, manifestReadPlan, specPathOf, specApproved, pivotalByCheck, touchesPivotal, checkVerdict, rulingVerdict, rulingCovers, markerLine, VERDICT_MARKERS, CHECKABLE_REASONS, approvedListError, approvedCopyPlan, approvedCopy, decodeContent, copyHash, ACTIONS_BOT, codexFindingsAnswered, secondReview, pathsOf, countTestLines, countPrTestLines, REMOVED_TEST_LINE, parseOpsPolicy, globToRegExp, linkedIssue, agentSafe, classify, classifyFile, isPatchBump, verdictFor, reviewState, humanApproved, reviewOverridden, decide };
+module.exports = { scriptsOnlyManifest, manifestReadPlan, specPathOf, specApproved, pivotalByCheck, touchesPivotal, checkVerdict, rulingVerdict, rulingCovers, markerLine, VERDICT_MARKERS, CHECKABLE_REASONS, approvedListError, approvedCopyPlan, approvedCopy, decodeContent, copyHash, ACTIONS_BOT, codexFindingsAnswered, secondReview, pathsOf, countTestLines, countPrTestLines, REMOVED_TEST_LINE, parseOpsPolicy, globToRegExp, linkedIssue, agentSafe, classify, classifyFile, isPatchBump, verdictFor, reviewState, humanApproved, reviewOverridden, approvalEvent, updateChain, carryCandidate, patchDiff, carriedApproval, carriedNote, decide };

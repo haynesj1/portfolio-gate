@@ -141,6 +141,18 @@ node -p "require('./gate/gate').copyHash(require('fs').readFileSync('path/to/fil
 
 **Off switch:** with no entries (`{ "files": [], "blocks": [] }`, so no caller entry either) the gate reads nothing and behaves exactly as it did before approved copies.
 
+## An approval survives an update from the base branch
+
+Updating a branch from main (GitHub's "Update branch", a merge of the base branch) gives the pull request a new head, which used to say `approval predates this commit`. The owner's `human-approved` given at an earlier head A of the same pull request now stands at the new head when, and only when, all of these hold (portfolio-ops decision 0026, item S2; issue #41):
+
+1. **The approval was valid at A.** The owner's last `human-approved` label event is direct (not via an app), later than the gate's first recorded run for this PR on A, and no force push came after that run. A is the nearest such earlier head.
+2. **Only updates since.** Every commit from the head back to A is a two-parent merge whose first parent is the previous commit of this pull request and whose other parent is not one of its commits and is an ancestor of the base branch's current tip (whatever the base branch is called). A real commit, a merge of another branch, or a merge made the wrong way round stops it.
+3. **The same diff.** The pull request's own diff (from its merge base with the base tip) is identical at A and at the head: the same files, statuses, rename sources and patch text, byte for byte, line numbers included. Hand edits in a merge, or conflicts resolved so that the PR's own change differs, are a real change. A conflict resolved so that the PR's diff is byte-identical carries over: the head is then exactly the base plus the patch the owner approved.
+
+The status then reads as before, followed by the reason the pull request needed the owner and a note, for example `human-approved and reviewed — pivotal path src/routes/reveal/x.ts; approved at 1a2b3c4, since then only updates from main` (the reason is shortened first, so the note stays whole), and the job summary names the commit it was carried from. Everything else fails closed and keeps `approval predates this commit`: a failed read, 300 or more files in a compare (the list may be cut off), a file with no patch (binary or too large) unless it is a rename with no change, a patch whose lines do not add up to its counts, 250 or more commits in the pull request, more than ten updates in a row, or a head that is not a commit SHA. `review:override` is never carried.
+
+The evidence is read only when `human-approved` is on the pull request, given directly by the owner, and not already valid for the head: the commit parents from the commit list the gate already reads, one read of the base branch tip, one workflow-run list per earlier head looked at (nearest first), one compare per merge (its other parent against the base tip) and two compares for the diffs, all by SHA. It never checks out or runs pull request code, and the re-check after a pass repeats none of these reads.
+
 ## Where the gate runs
 
 The gate's job takes about ten seconds, and GitHub bills each job in a private repository as a whole minute. A repository can run it on the owner's own (self-hosted) runner instead, which uses no Actions minutes:
@@ -162,7 +174,7 @@ The agents act with the owner's GitHub identity: they can push, comment, label a
 | The gate's own code | App repos call it only from `pull_request_target` / `issue_comment`, which run the default-branch copy, so a PR can't change the gate judging it |
 | Review verdicts | Structured, bound to the head SHA, and posted by known bot accounts |
 | Check and ruling verdicts | Structured and bound to the head SHA, but accepted from the owner's account: **not** forgery-proof; each merge they allow is audited outside the gate (see the checked tier) |
-| Approval timing | The label event must be by the owner directly (not `performed_via_github_app`) and later than the gate's first recorded run for this PR and SHA, and than any force push |
+| Approval timing | The label event must be by the owner directly (not `performed_via_github_app`) and later than the gate's first recorded run for this PR and SHA, and than any force push; or it carries over an update from the base branch ([above](#an-approval-survives-an-update-from-the-base-branch)) |
 
 Reviewers can be wrong, so the owner can overrule blocking findings for the current commit with `review:override` (same rules as approval).
 
