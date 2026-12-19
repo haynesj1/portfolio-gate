@@ -1463,38 +1463,40 @@ test('#31: the spec an issue names, and when it counts as approved', () => {
   for (const text of ['', null, 'Status: draft', 'Status: not approved', 'Status: draft\nWhen accepted, set Status: approved']) assert.equal(g.specApproved(text), false, String(text));
 });
 
-test('#31: with the trial on and an approved spec, a pivotal file puts the PR in risk:checked, never low or agent', () => {
+test('#31, ended by decision 0026 (#43): with the trial on and an approved spec, a pivotal file is still risk:normal, never checked, low or agent', () => {
+  const WHY = 'pivotal path src/routes/reveal/page.svelte';
   const r = g.classify({ ...agentPr, policy: TRIAL, issue: withSpec(true), files: [pivotalFile] });
-  assert.deepEqual(r, { risk: 'checked', reasons: ['pivotal path src/routes/reveal/page.svelte'], agentWhy: 'pivotal path src/routes/reveal/page.svelte' });
-  // Markdown and an added test under a pivotal path would be risk:low anywhere else: here they are checked.
-  assert.equal(g.classify({ ...agentPr, policy: TRIAL, issue: withSpec(true), files: [f('docs/journey/welcome.md')] }).risk, 'checked');
-  assert.equal(g.classify({ ...agentPr, policy: TRIAL, issue: withSpec(true), files: [addedTest('src/routes/reveal/page.test.ts')] }).risk, 'checked');
+  assert.deepEqual(r, { risk: 'normal', reasons: [WHY], agentWhy: WHY });
+  // Markdown and an added test under a pivotal path: risk:normal too.
+  assert.equal(g.classify({ ...agentPr, policy: TRIAL, issue: withSpec(true), files: [f('docs/journey/welcome.md')] }).risk, 'normal');
+  assert.equal(g.classify({ ...agentPr, policy: TRIAL, issue: withSpec(true), files: [addedTest('src/routes/reveal/page.test.ts')] }).risk, 'normal');
   // a dead-code PR on a pivotal file is not risk:low either
   const dead = { ...agentPr, policy: TRIAL, issue: withSpec(true), labels: ['type:dead-code'], files: [f('src/routes/reveal/page.svelte', '-x', { additions: 0, deletions: 1 })] };
-  assert.equal(g.classify(dead).risk, 'checked');
+  assert.equal(g.classify(dead).risk, 'normal');
   // together with the other checkable reasons
-  assert.equal(g.classify({ ...agentPr, policy: TRIAL, issue: withSpec(true), files: [pivotalFile, f('src/auth/login.ts'), big] }).risk, 'checked');
+  assert.equal(g.classify({ ...agentPr, policy: TRIAL, issue: withSpec(true), files: [pivotalFile, f('src/auth/login.ts'), big] }).risk, 'normal');
 });
 
-test('#31: the check decides such a PR; the owner can still approve it', () => {
+test('#31, ended by decision 0026 (#43): a passing check does not pass such a PR; the owner can still approve it', () => {
   const input = { ...agentPr, policy: TRIAL, issue: withSpec(true), files: [pivotalFile] };
   const WHY = 'pivotal path src/routes/reveal/page.svelte';
-  assert.equal(g.decide({ ...input, feedback: [codex('H')] }).description, `risk:checked: waiting for the check of this commit — ${WHY}`);
+  assert.equal(g.decide({ ...input, feedback: [codex('H')] }).description, `${WAIT} — ${WHY}`);
   const pass = g.decide({ ...input, feedback: [codex('H'), checkV('H', 'pass')] });
-  assert.deepEqual([pass.state, pass.description], ['success', `risk:checked: check passed and reviewed — ${WHY}`]);
-  const unclear = g.decide({ ...input, feedback: [codex('H'), checkV('H', 'unclear')] });
-  assert.deepEqual([unclear.state, unclear.description], ['pending', `risk:checked: check unclear; waiting for human-approved — ${WHY}`]);
+  assert.deepEqual([pass.state, pass.description, pass.check], ['pending', `${WAIT} — ${WHY}`, null]);
+  const approved = g.decide({ ...input, feedback: [codex('H')], labels: ['human-approved'], labelEvents: [label('2026-11-06T11:00:00Z')] });
+  assert.deepEqual([approved.state, approved.description], ['success', 'human-approved and reviewed']);
   // no review yet: nothing passes
   assert.equal(g.decide({ ...input, feedback: [checkV('H', 'pass')] }).state, 'pending');
 });
 
-test('#31: without the key, without an approved spec, or with any other rule failing, the PR is risk:normal as before', () => {
+test('#31, ended by decision 0026 (#43): with or without the key, an approved spec, or any other rule, the PR is risk:normal for its pivotal file', () => {
   const normal = (extra, why = 'pivotal path src/routes/reveal/page.svelte') => {
     const r = g.classify({ ...agentPr, policy: TRIAL, issue: withSpec(true), files: [pivotalFile], ...extra });
     assert.equal(r.risk, 'normal', JSON.stringify(extra));
     assert.equal(r.agentWhy, why, JSON.stringify(extra));
     assert.ok(r.reasons.includes('pivotal path src/routes/reveal/page.svelte'), JSON.stringify(extra));
   };
+  normal({}); // key on, spec approved
   normal({ policy: listsAgent }); // key absent
   normal({ policy: g.parseOpsPolicy(`agent_safe: true\npivotal_spec_check: false\n${LISTS}`) });
   normal({ policy: g.parseOpsPolicy(`agent_safe: true\npivotal_spec_check: true\nchecked_tier: false\n${LISTS}`) });
@@ -1502,32 +1504,29 @@ test('#31: without the key, without an approved spec, or with any other rule fai
   normal({ issue: queued }); // the workflow read no spec
   normal({ issue: withSpec(false) }); // named, not approved
   normal({ issue: { ...queued, spec: { path: null, approved: false } } }); // none named
-  normal({ issue: { ...queued, spec: { path: 'specs/reveal.md', approved: 'true' } } }); // only the boolean true counts
+  normal({ issue: { ...queued, spec: { path: 'specs/reveal.md', approved: 'true' } } }); // only the boolean true ever counted
   normal({ issue: null });
-  // The branch and issue rules come first and are not reasons the check accepts.
-  normal({ headRef: 'feature/x' }, 'not an agent branch');
-  normal({ issue: { ...withSpec(true), labels: ['ready', 'pivotal'] } }, 'linked issue is pivotal');
-  normal({ issue: { ...withSpec(true), labels: ['agent:claude'] } }, 'linked issue was not queued (ready)');
-  normal({ issue: { ...withSpec(true), state: 'closed' } }, 'linked issue is not open');
-  // A dependency file is not checkable, so the whole PR stays with the owner.
-  normal({ files: [pivotalFile, f('package.json')] }, 'pivotal path src/routes/reveal/page.svelte');
+  // The pivotal file is decided before the branch and issue rules, so it is the reason the status names.
+  normal({ headRef: 'feature/x' });
+  normal({ issue: { ...withSpec(true), labels: ['ready', 'pivotal'] } });
+  normal({ issue: { ...withSpec(true), labels: ['agent:claude'] } });
+  normal({ issue: { ...withSpec(true), state: 'closed' } });
+  normal({ files: [pivotalFile, f('package.json')] });
   // A protected path is decided before any of this.
   assert.deepEqual(g.classify({ ...agentPr, policy: TRIAL, issue: withSpec(true), files: [pivotalFile, f('specs/reveal.md')] }).reasons, ['protected path specs/reveal.md']);
   // Not an agent PR at all (a person's branch): the pivotal file still needs the owner.
   assert.equal(g.decide({ ...base, policy: TRIAL, issue: null, files: [pivotalFile], feedback: [codex('H'), checkV('H', 'pass')] }).description, `${WAIT} — pivotal path src/routes/reveal/page.svelte`);
 });
 
-test('#31: the reason is accepted by the checked tier only under the trial', () => {
-  const safe = { ok: false, reasons: [{ code: 'pivotal', why: 'pivotal path x' }] };
-  assert.equal(g.pivotalByCheck(TRIAL, withSpec(true)), true);
-  assert.equal(g.pivotalByCheck(listsAgent, withSpec(true)), false);
-  assert.equal(g.pivotalByCheck(TRIAL, withSpec(false)), false);
-  assert.equal(g.pivotalByCheck(TRIAL, null), false);
+test('#31, ended by decision 0026 (#43): the checked tier never accepts the pivotal reason', () => {
   assert.ok(!g.CHECKABLE_REASONS.has('pivotal'));
+  assert.equal(g.pivotalByCheck, undefined);
+  // agentSafe still lists it as a reason; with the trial key on and an approved spec it is still not checkable.
+  const safe = g.agentSafe({ headRef: 'claude/7', files: [pivotalFile], policy: TRIAL, issue: withSpec(true) });
+  assert.deepEqual(safe.reasons.map((r) => r.code), ['pivotal']);
   assert.equal(g.touchesPivotal([f('src/a.ts'), f('src/b.ts', '+x', { status: 'renamed', previous_filename: 'src/routes/reveal/b.ts' })], TRIAL), true);
   assert.equal(g.touchesPivotal([f('src/a.ts')], TRIAL), false);
   assert.equal(g.touchesPivotal([f('src/a.ts')], null), false);
-  void safe;
 });
 
 // ---- package.json that only changes ordinary scripts (#34; decision 0023, answer 5a) ----
@@ -2053,4 +2052,185 @@ test('S2: a carried approval does not stand in for a missing Claude review of a 
 test('S2 carryCandidate: a failed adoption read stops the search', () => {
   const chain = [{ sha: SM2, first: SM, other: SB2 }, { sha: SM, first: SA, other: SB }];
   assert.equal(g.carryCandidate({ chain, adoptions: new Map([[SM, g.UNREADABLE], [SA, '2026-11-06T09:00:00Z']]), approvedAt: '2026-11-06T10:00:00Z' }), null);
+});
+
+// ---- #43: the fixed list on the linked issue (decision 0026, answer 6a) --------
+const readIssue = (extra = {}) => ({ number: 7, read: true, labels: ['ready'], body: 'Builds the page.', pivotalEver: false, ...extra });
+
+test('#43: a Fixed list line names its ids; a line naming none, or the words mid-sentence, names nothing', () => {
+  assert.deepEqual(g.fixedListItems('Fixed list: L6'), ['L6']);
+  assert.deepEqual(g.fixedListItems('Intro.\n\n**Fixed list:** L2, L6\n'), ['L2', 'L6']);
+  assert.deepEqual(g.fixedListItems('- fixed list: l6 (public text)\n> Fixed list: L06 and L6'), ['L6']);
+  assert.deepEqual(g.fixedListItems('Fixed list: L2\nFixed list: L5'), ['L2', 'L5']);
+  for (const body of ['', null, undefined, 'Fixed list: none', 'Fixed list:', 'Fixed list: n/a', 'This touches the fixed list: L6', 'Fixed lists: L6', 'L6 Fixed list']) {
+    assert.deepEqual(g.fixedListItems(body), [], String(body));
+  }
+});
+
+test('#43: the other ways a Fixed list line is written count too', () => {
+  const forms = {
+    heading: '## Fixed list: L6',
+    'numbered list': '1. Fixed list: L6',
+    'numbered list, parenthesis': '2) Fixed list: L6',
+    hyphenated: 'Fixed-list: L6',
+    'no-break space': 'Fixed list: L6',
+    'double space': 'Fixed  list: L6',
+    'full-width colon': 'Fixed list： L6',
+    'space in the id': 'Fixed list: L 6',
+    'table row': '| Fixed list | L6 |',
+    'table row, bold with colon': '| **Fixed list:** | L6 |',
+    'quoted heading': '> ### Fixed list: L6',
+    'italic': '_Fixed list_: L6',
+    'after an unclosed comment opener': '<!-- Fixed list: L6',
+    'after an unclosed fence': 'Intro.\n```\nFixed list: L6',
+    'after a closed comment': '<!-- planner note -->\nFixed list: L6',
+    'after a closed fence': '```\ncode\n```\nFixed list: L6',
+  };
+  for (const [name, body] of Object.entries(forms)) assert.deepEqual(g.fixedListItems(body), ['L6'], name);
+  assert.deepEqual(g.fixedListItems('| Fixed list | L 2, L6 |'), ['L2', 'L6']);
+});
+
+test('#43: a Fixed list line inside a closed fenced block or a closed HTML comment does not count', () => {
+  for (const body of ['```\nFixed list: L6\n```', '~~~~\nFixed list: L6\n~~~~', '````md\nFixed list: L6\n````', '<!-- Fixed list: L6 -->', 'Text <!--\nFixed list: L6\n--> more']) {
+    assert.deepEqual(g.fixedListItems(body), [], body);
+  }
+  // a shorter or different closing fence does not close it, so the line counts
+  assert.deepEqual(g.fixedListItems('````\nFixed list: L6\n```'), ['L6']);
+  assert.deepEqual(g.fixedListItems('```\nFixed list: L6\n~~~'), ['L6']);
+});
+
+test('#43: the label history counts only from the cut-over, and fails closed', () => {
+  assert.equal(g.FIXED_LIST_LABEL_SINCE, '2026-12-20T00:00:00Z');
+  const ev = (event, at, name = 'pivotal') => ({ event, label: { name }, created_at: at });
+  // labelled before the cut-over (old meaning: a screen), removed since: not marked
+  assert.equal(g.labelledSinceCutOver([ev('labeled', '2026-11-06T08:00:00Z'), ev('unlabeled', '2026-12-21T08:00:00Z')]), false);
+  assert.equal(g.fixedListMark(readIssue({ pivotalEver: false })).marked, false);
+  // the same label still on the issue: marked, whenever it was added
+  assert.equal(g.fixedListMark(readIssue({ labels: ['pivotal'], pivotalEver: false })).marked, true);
+  // labelled at or after the cut-over, then removed: marked
+  for (const at of ['2026-12-20T00:00:00Z', '2026-12-21T08:00:00Z']) assert.equal(g.labelledSinceCutOver([ev('labeled', at), ev('unlabeled', '2026-12-22T08:00:00Z')]), true, at);
+  assert.equal(g.labelledSinceCutOver([ev('labeled', '2026-12-21T08:00:00Z', 'Pivotal')]), true);
+  // an event with no readable time: marked
+  for (const at of [undefined, null, '', 'yesterday']) assert.equal(g.labelledSinceCutOver([ev('labeled', at)]), true, String(at));
+  // other labels and other events do not count; a history that is not a list is unreadable
+  assert.equal(g.labelledSinceCutOver([ev('labeled', '2026-12-21T08:00:00Z', 'ready'), ev('unlabeled', '2026-12-21T08:00:00Z'), ev('labeled', undefined, 'ready')]), false);
+  assert.equal(g.labelledSinceCutOver([]), false);
+  for (const x of [null, undefined, {}, 'x']) assert.equal(g.labelledSinceCutOver(x), null, String(x));
+  assert.equal(g.fixedListMark(readIssue({ pivotalEver: g.labelledSinceCutOver(null) })).marked, true);
+});
+
+test('#43: a Fixed list line in inline code counts', () => {
+  for (const body of ['`Fixed list: L6`', 'Fixed list: `L6`', '- `Fixed list:` `L6`', '**`Fixed list: L6`**', '| `Fixed list` | `L6` |']) assert.deepEqual(g.fixedListItems(body), ['L6'], body);
+});
+
+test('#43: the body is read in linear time; a body over the cap marks', () => {
+  const size = 64 * 1024 - 2;
+  const shapes = {
+    'blank lines': '\n'.repeat(size),
+    'list markers': '-\n'.repeat(size / 2),
+    'quote marks': '>\n'.repeat(size / 2),
+    'numbered markers': '1.\n'.repeat(Math.floor(size / 3)),
+    'long marker lines': `${'- '.repeat(5000)}\n`.repeat(6),
+    'digits': `${'1'.repeat(10000)}\n`.repeat(6),
+    'unclosed comments': '<!--'.repeat(size / 4),
+    'unclosed fences': '```\n````\n'.repeat(Math.floor(size / 9)),
+    'growing fences': Array.from({ length: 300 }, (_, i) => '`'.repeat(3 + i)).join('\n'),
+    'fixed list words': 'fixed list fixed list\n'.repeat(Math.floor(size / 22)),
+  };
+  for (const [name, body] of Object.entries(shapes)) {
+    assert.ok(body.length <= g.FIXED_LIST_BODY_MAX, name);
+    const t = process.hrtime.bigint();
+    assert.deepEqual(g.fixedListItems(body), [], name);
+    const ms = Number(process.hrtime.bigint() - t) / 1e6;
+    assert.ok(ms < 500, `${name}: ${ms} ms`);
+  }
+  // still found at the end of such a body
+  assert.deepEqual(g.fixedListItems(`${'-\n'.repeat(30000)}Fixed list: L2`), ['L2']);
+  // over the cap: not read, and the issue is marked
+  const long = `Fixed list: none\n${'x'.repeat(g.FIXED_LIST_BODY_MAX)}`;
+  assert.equal(g.fixedListItems(long), null);
+  assert.deepEqual(g.fixedListMark(readIssue({ body: long })), { marked: true, why: 'fixed list: body of linked issue #7 too long to read', items: [] });
+  assert.equal(g.needsLabelHistory(readIssue({ body: long })), false);
+  // the items the workflow read once are used as given
+  assert.equal(g.fixedListMark(readIssue({ body: '', items: ['L5'] })).why, 'fixed list L5: linked issue #7');
+  assert.equal(g.fixedListMark(readIssue({ body: 'Fixed list: L5', items: null })).marked, true);
+  assert.equal(g.fixedListMark(readIssue({ body: 'Fixed list: L5', items: 'x' })).why, 'fixed list L5: linked issue #7');
+});
+
+test('#43: the label is compared case-insensitively', () => {
+  for (const name of ['pivotal', 'Pivotal', 'PIVOTAL']) assert.equal(g.isFixedListLabel(name), true, name);
+  for (const name of [null, undefined, '', 'pivotal-x', ' pivotal', 7]) assert.equal(g.isFixedListLabel(name), false, String(name));
+  assert.equal(g.fixedListMark(readIssue({ labels: ['Pivotal'] })).marked, true);
+  assert.equal(g.needsLabelHistory(readIssue({ labels: ['PIVOTAL'] })), false);
+});
+
+test('#43: fixedListMark: no linked issue marks nothing; an unreadable issue or history marks', () => {
+  for (const none of [null, undefined]) assert.deepEqual(g.fixedListMark(none), { marked: false, why: null, items: [] });
+  assert.deepEqual(g.fixedListMark(readIssue()), { marked: false, why: null, items: [] });
+  assert.deepEqual(g.fixedListMark(readIssue({ body: 'Fixed list: none' })), { marked: false, why: null, items: [] });
+  const marked = (linked, why) => { const m = g.fixedListMark(linked); assert.equal(m.marked, true, JSON.stringify(linked)); assert.equal(m.why, why, JSON.stringify(linked)); };
+  marked(readIssue({ labels: ['ready', 'pivotal'] }), 'fixed list: linked issue #7');
+  marked(readIssue({ pivotalEver: true }), 'fixed list: linked issue #7'); // the label was taken off
+  marked(readIssue({ body: 'Fixed list: L6' }), 'fixed list L6: linked issue #7');
+  marked(readIssue({ labels: ['pivotal'], body: 'Fixed list: L2, L6' }), 'fixed list L2, L6: linked issue #7');
+  // fail closed
+  marked({ number: 7, read: false }, 'fixed list: linked issue #7 not readable');
+  marked(readIssue({ read: 'true' }), 'fixed list: linked issue #7 not readable');
+  marked(readIssue({ pivotalEver: null }), 'fixed list: label history of linked issue #7 not readable');
+  marked(readIssue({ pivotalEver: undefined }), 'fixed list: label history of linked issue #7 not readable');
+  marked(readIssue({ pivotalEver: 'false' }), 'fixed list: label history of linked issue #7 not readable');
+  marked(readIssue({ labels: null }), 'fixed list: labels of linked issue #7 not readable');
+  marked({ read: true, labels: [], body: '', pivotalEver: false }, 'fixed list: linked issue #? not readable');
+  marked('7', 'fixed list: linked issue #? not readable');
+  marked([], 'fixed list: linked issue #? not readable');
+});
+
+test('#43: the history is needed only when the issue read shows no mark', () => {
+  assert.equal(g.needsLabelHistory(readIssue({ pivotalEver: null })), true);
+  assert.equal(g.needsLabelHistory(readIssue({ labels: ['pivotal'] })), false);
+  assert.equal(g.needsLabelHistory(readIssue({ body: 'Fixed list: L6' })), false);
+  for (const x of [null, undefined, { number: 7, read: false }, readIssue({ labels: null })]) assert.equal(g.needsLabelHistory(x), false, JSON.stringify(x));
+  assert.equal(g.FIXED_LIST_LABEL, 'pivotal');
+});
+
+test('#43: a marked linked issue makes every tier risk:normal, with or without agent_safe', () => {
+  const MARK = readIssue({ labels: ['ready'], body: 'Fixed list: L6' });
+  const WHY = 'fixed list L6: linked issue #7';
+  const normal = (input, label) => assert.deepEqual(g.classify({ ...input, fixedListIssue: MARK }), { risk: 'normal', reasons: [WHY], agentWhy: WHY }, label);
+  // each would pass without the mark
+  const cases = {
+    'docs (risk:low)': { ...base, files: [f('README.md'), f('docs/about.md')] },
+    'added test (risk:low)': { ...base, files: [addedTest('src/a.test.ts')] },
+    'agent-safe (risk:agent)': agentPr,
+    'sensitive (risk:checked)': sensitivePr,
+    'approved copy (risk:low)': copyInput([f(COPY)], { [COPY]: { head: CALLER_TEXT } }),
+    'dead code (risk:low)': { ...base, labels: ['type:dead-code'], files: [f('src/a.ts', '-old', { additions: 0 })] },
+    'Dependabot patch bump (risk:low)': { ...base, author: 'dependabot[bot]', title: 'Bump a from 1.2.3 to 1.2.4', commitAuthors: ['dependabot[bot]'], files: [f('package.json')] },
+  };
+  for (const [label, input] of Object.entries(cases)) {
+    assert.notEqual(g.classify({ ...input, fixedListIssue: readIssue() }).risk, 'normal', label);
+    assert.notEqual(g.classify(input).risk, 'normal', label);
+    normal(input, label);
+    normal({ ...input, policy: null }, `${label}, no .ops.yml`);
+    normal({ ...input, policy: g.parseOpsPolicy('app: x\n') }, `${label}, agent_safe off`);
+  }
+  // an unreadable issue holds them all the same
+  for (const [label, input] of Object.entries(cases)) {
+    assert.equal(g.classify({ ...input, fixedListIssue: { number: 7, read: false } }).risk, 'normal', label);
+    assert.equal(g.classify({ ...input, fixedListIssue: readIssue({ pivotalEver: null }) }).risk, 'normal', label);
+    assert.equal(g.classify({ ...input, fixedListIssue: readIssue({ pivotalEver: true }) }).risk, 'normal', label);
+  }
+});
+
+test('#43: a marked PR waits for human-approved, which passes it; a check does not', () => {
+  const input = { ...sensitivePr, fixedListIssue: readIssue({ labels: ['ready', 'pivotal'] }) };
+  const d = g.decide({ ...input, feedback: [codex('H'), checkV('H', 'pass')] });
+  assert.deepEqual([d.state, d.risk, d.check, d.description], ['pending', 'normal', null, `${WAIT} — fixed list: linked issue #7`]);
+  const docs = g.decide({ ...base, files: [f('README.md')], fixedListIssue: readIssue({ body: 'Fixed list: L6' }) });
+  assert.deepEqual([docs.state, docs.description], ['pending', `${WAIT} — fixed list L6: linked issue #7`]);
+  const approved = g.decide({ ...input, labels: ['human-approved'], labelEvents: [label('2026-11-06T11:00:00Z')] });
+  assert.deepEqual([approved.state, approved.description], ['success', 'human-approved and reviewed']);
+  // an approval of an earlier commit does not
+  const stale = g.decide({ ...input, labels: ['human-approved'], labelEvents: [label('2026-11-06T09:00:00Z')] });
+  assert.deepEqual([stale.state, stale.description], ['pending', 'risk:normal: approval predates this commit; remove and re-add human-approved — fixed list: linked issue #7']);
 });

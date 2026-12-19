@@ -245,8 +245,9 @@ function parseOpsPolicy(text) {
   // so syntax this parser doesn't understand can never drop a restriction.
   // checkedTier (issue #21): on unless `checked_tier: false`; it only ever
   // applies where agentSafe is also true. Once false it stays false.
-  // pivotalSpecCheck (issue #31, a trial): off unless `pivotal_spec_check: true`; it only ever applies where
-  // agentSafe and checkedTier are also true.
+  // pivotalSpecCheck (issue #31, a trial ended by decision 0026, issue #43): off unless `pivotal_spec_check: true`.
+  // Still parsed, and a value other than true or false still switches the tiers off, but it no longer changes a
+  // tier: a pivotal_paths file is risk:normal either way.
   const policy = { agentSafe: false, maxLines: 400, sensitive: [], pivotal: [], checkedTier: true, pivotalSpecCheck: false };
   const off = (why) => ({ ...policy, agentSafe: false, checkedTier: false, pivotalSpecCheck: false, invalid: why });
   let list = null;
@@ -295,10 +296,14 @@ function globToRegExp(glob) {
 const matchesAny = (file, globs) => globs.some((g) => globToRegExp(g).test(file));
 const pathsOf = (f) => (f.previous_filename && f.previous_filename !== f.filename ? [f.filename, f.previous_filename] : [f.filename]);
 
-// Trial (issue #31; portfolio-ops decision 0017). The spec an issue names is the first `specs/<name>.md` path in
-// its body; a path with an empty, `.` or `..` segment names nothing. A spec is approved when the first "Status:" in
-// the file is followed by the word "approved" ("Status: approved", "**Status:** approved"): the same rule the
-// portfolio-ops dispatcher uses. The workflow reads the file from the default branch, never from the PR.
+// Trial (issue #31; portfolio-ops decision 0017), ended by decision 0026 (issue #43). Under it, a pivotal_paths
+// file whose issue named an approved spec went to the checked tier. Under 0026 `pivotal_paths` is the short list,
+// the paths that carry the fixed list, so a pivotal_paths file is risk:normal whatever `pivotal_spec_check` says.
+// The key is still parsed (so the lines still in the apps' .ops.yml stay readable), and the workflow still reads
+// and shows the spec where it is set; neither changes the tier. They go once the apps have removed the line.
+// The spec an issue names is the first `specs/<name>.md` path in its body; a path with an empty, `.` or `..`
+// segment names nothing. A spec is approved when the first "Status:" in the file is followed by the word
+// "approved" ("Status: approved", "**Status:** approved"): the same rule the portfolio-ops dispatcher uses.
 const SPEC_LINK = /\bspecs\/[\w./-]+\.md\b/;
 function specPathOf(body) {
   const m = SPEC_LINK.exec(String(body || ''));
@@ -306,12 +311,113 @@ function specPathOf(body) {
   return m[0];
 }
 const specApproved = (text) => { const m = /\bstatus\b[\s*_]*:[\s*_]*([a-z]+)/i.exec(String(text || '')); return !!m && m[1].toLowerCase() === 'approved'; };
-// Does the trial let the check stand in for the owner on a pivotal_paths file? Only where the repo opted in to all
-// three tiers and the linked issue names a spec the workflow found approved on the default branch (issue.spec).
-const pivotalByCheck = (policy, issue) => policy?.agentSafe === true && policy.checkedTier === true
-  && policy.pivotalSpecCheck === true && issue?.spec?.approved === true;
 // Does the PR change a pivotal_paths file (either path of a rename)? The workflow reads the spec only then.
 const touchesPivotal = (files, policy) => (files || []).flatMap(pathsOf).some((n) => matchesAny(n, policy?.pivotal || []));
+
+// The fixed list on the linked issue (portfolio-ops decision 0026, answer 6a; issue #43). For an item of the fixed
+// list that no path shows (public text in the owner's name, going live), the planner marks the issue with the
+// `pivotal` label and a body line `Fixed list: L6`. A PR whose linked issue is marked is risk:normal before any
+// other tier is decided. Agents act with the owner's identity (decision 0003) and can take a label off, so the
+// mark is read fail-closed. `linked` is what the workflow read:
+//   null or undefined: the PR names no linked issue, or the number is a pull request: no mark;
+//   { number, read: false }: the issue could not be read (a 404 included): marked;
+//   { number, read: true, labels, body, pivotalEver }: pivotalEver is true when the issue's event history has a
+//     `labeled` event for `pivotal` at or after FIXED_LIST_LABEL_SINCE (whoever added it, removed since or not;
+//     labelledSinceCutOver), false when it has none, and null when the history could not be read (marked) or was
+//     not read because the issue already shows the mark.
+// Marked when the issue carries `pivotal` now, carried it at any time since the cut-over, has a `Fixed list:` line naming at least one id
+// `L<n>`, or could not be read. A `Fixed list:` line naming no id (such as `Fixed list: none`) marks nothing.
+// Returns { marked, why, items }.
+const FIXED_LIST_LABEL = 'pivotal';
+// Label names compare case-insensitively (GitHub treats `Pivotal` and `pivotal` as one label).
+const isFixedListLabel = (name) => typeof name === 'string' && name.toLowerCase() === FIXED_LIST_LABEL;
+// A `Fixed list` line, read generously: when unsure, it counts. Read line by line, with only horizontal space
+// inside a line, so the cost is linear in the body (issue #43, the second attack read). Before the words, any of:
+// spaces, quote marks (`>`), an unclosed `<!--`, heading marks (`#`), a table cell (`|`), a list marker (`-`, `*`,
+// `+`, `1.`, `1)`), bold, italic or code marks (`` ` ``). Between the words, any spaces (a no-break space included),
+// a hyphen or a backtick. Then a colon (or a full-width one) or a table cell border, and the rest of the line, where
+// each `L<n>` (`L6`, `L 6`, `L06`, `` `L6` ``) is an id. Only the first FIXED_LIST_LINE_MAX characters of a line are
+// read. A body longer than FIXED_LIST_BODY_MAX (GitHub's own limit for an issue body) is not read: it marks.
+const FIXED_LIST_LINE = /^(?:[ \t >#|*_+`-]|\d+[.)]|<!--)*fixed[ \t `-]*list[ \t *_`]*[:：|](.*)$/i;
+const FIXED_LIST_ID = /\bL[ \t ]*(\d+)\b/gi;
+const FIXED_LIST_BODY_MAX = 65536;
+const FIXED_LIST_LINE_MAX = 1000;
+const FIXED_LIST_FENCES_MAX = 200; // more fence lines than this: none hides anything (when unsure, count it)
+// The lines of the body without what Markdown never shows: HTML comments that are closed, and fenced code blocks
+// that are closed (``` or ~~~, the closing fence of the same kind and at least as long). An unclosed comment or
+// fence hides nothing, so a mark is never lost to a stray marker. Linear, apart from the fence search, which is
+// bounded by FIXED_LIST_FENCES_MAX.
+function shownLines(text) {
+  let shown = '';
+  for (let at = 0; ;) {
+    const open = text.indexOf('<!--', at);
+    const close = open === -1 ? -1 : text.indexOf('-->', open + 4);
+    if (close === -1) { shown += text.slice(at); break; }
+    shown += text.slice(at, open);
+    at = close + 3;
+  }
+  const lines = shown.split(/\r\n|\r|\n/).map((l) => l.slice(0, FIXED_LIST_LINE_MAX));
+  const FENCE = /^ {0,3}(`{3,}|~{3,})/;
+  if (lines.filter((l) => FENCE.test(l)).length > FIXED_LIST_FENCES_MAX) return lines;
+  const hidden = new Set();
+  for (let i = 0; i < lines.length; i++) {
+    const open = FENCE.exec(lines[i]);
+    if (!open) continue;
+    const closing = new RegExp(`^ {0,3}${open[1][0] === '`' ? '`' : '~'}{${open[1].length},}[ \\t]*$`);
+    let close = -1;
+    for (let j = i + 1; j < lines.length; j++) if (closing.test(lines[j])) { close = j; break; }
+    if (close === -1) continue;
+    for (let j = i; j <= close; j++) hidden.add(j);
+    i = close;
+  }
+  return lines.filter((_, i) => !hidden.has(i));
+}
+// The ids the body's Fixed list lines name: [] for none, null for a body too long to read (which marks).
+function fixedListItems(body) {
+  const text = String(body || '');
+  if (text.length > FIXED_LIST_BODY_MAX) return null;
+  const items = [];
+  for (const line of shownLines(text)) {
+    const m = FIXED_LIST_LINE.exec(line);
+    if (!m) continue;
+    for (const id of m[1].matchAll(FIXED_LIST_ID)) { const v = `L${Number(id[1])}`; if (!items.includes(v)) items.push(v); }
+  }
+  return items;
+}
+// The ids of a read issue: the workflow reads the body once per gather and passes them as `items` (an array, or null
+// for a body too long to read); otherwise they are read here.
+const itemsOf = (linked) => (Object.hasOwn(linked, 'items') && (linked.items === null || Array.isArray(linked.items)) ? linked.items : fixedListItems(linked.body));
+function fixedListMark(linked) {
+  const none = { marked: false, why: null, items: [] };
+  if (linked === null || linked === undefined) return none;
+  const n = isPlainObject(linked) && Number.isInteger(linked.number) ? linked.number : '?';
+  if (!isPlainObject(linked) || n === '?' || linked.read !== true) return { marked: true, why: `fixed list: linked issue #${n} not readable`, items: [] };
+  const labels = Array.isArray(linked.labels) ? linked.labels : null;
+  const read = itemsOf(linked);
+  if (read === null) return { marked: true, why: `fixed list: body of linked issue #${n} too long to read`, items: [] };
+  const items = read;
+  const named = items.length ? ` ${items.join(', ')}` : '';
+  if (!labels) return { marked: true, why: `fixed list: labels of linked issue #${n} not readable`, items };
+  if (items.length || labels.some(isFixedListLabel) || linked.pivotalEver === true) return { marked: true, why: `fixed list${named}: linked issue #${n}`, items };
+  if (linked.pivotalEver !== false) return { marked: true, why: `fixed list: label history of linked issue #${n} not readable`, items };
+  return none;
+}
+// The cut-over of the label's meaning. Before it, `pivotal` meant "a screen the owner sees first" (decision 0017);
+// from it, "an item of the fixed list" (decision 0026, answer 6a; issue #43). So the history counts only `labeled`
+// events at or after this time: an issue labelled in the old sense is cleared by taking the label off, while a label
+// added from the cut-over on cannot be escaped by removing it. A label the issue carries now always marks, whenever
+// it was added (fixedListMark reads the labels directly).
+const FIXED_LIST_LABEL_SINCE = '2026-12-20T00:00:00Z';
+// From the issue's events (issues.listEvents): true when one is a `labeled` event for the label at or after the
+// cut-over, or one with no readable time (fail closed); false when none is; null when the list is not a list.
+function labelledSinceCutOver(events) {
+  if (!Array.isArray(events)) return null;
+  const since = Date.parse(FIXED_LIST_LABEL_SINCE);
+  return events.some((e) => e?.event === 'labeled' && isFixedListLabel(e.label?.name) && !(Date.parse(e.created_at) < since));
+}
+// Does the workflow still need the issue's event history to decide? Only when the issue it read shows no mark.
+const needsLabelHistory = (linked) => isPlainObject(linked) && linked.read === true && Array.isArray(linked.labels)
+  && !linked.labels.some(isFixedListLabel) && Array.isArray(itemsOf(linked)) && !itemsOf(linked).length;
 
 // The issue an agent PR implements: from a `claude/<n>` or `codex/<n>` branch,
 // else the first `Closes #n` in the body.
@@ -414,11 +520,10 @@ function agentSafe({ headRef, files, policy, issue, manifestContents }) {
 // deleted file, a removed or skipped test. Any other code, including one added
 // to agentSafe later, keeps the PR at risk:normal.
 const CHECKABLE_REASONS = new Set(['size', 'sensitive', 'deleted', 'tests']);
-// `pivotal` is accepted only under the trial of issue #31 (pivotalByCheck): never by default.
-function checkedTier(safe, policy, issue) {
-  const accepted = (code) => CHECKABLE_REASONS.has(code) || (code === 'pivotal' && pivotalByCheck(policy, issue));
+// `pivotal` is never accepted: a pivotal_paths file carries the fixed list (decision 0026; issue #43).
+function checkedTier(safe, policy) {
   return policy?.agentSafe === true && policy.checkedTier === true && !safe.ok
-    && Array.isArray(safe.reasons) && safe.reasons.length > 0 && safe.reasons.every((r) => accepted(r.code));
+    && Array.isArray(safe.reasons) && safe.reasons.length > 0 && safe.reasons.every((r) => CHECKABLE_REASONS.has(r.code));
 }
 
 function isPatchBump(title) {
@@ -553,7 +658,11 @@ function approvedCopy({ list, files, contents }) {
 // pushed onto a Dependabot branch by anyone else loses the Dependabot path.
 // approvedCopies / copyContents: see approvedCopy above (absent: no approved copies).
 // manifestContents: see agentSafe (absent: every package.json is a dependency change).
-function classify({ author, title, labels, files, commitAuthors = [], headRef, policy, issue, approvedCopies, copyContents, manifestContents }) {
+// fixedListIssue: see fixedListMark (absent: no linked issue).
+function classify({ author, title, labels, files, commitAuthors = [], headRef, policy, issue, approvedCopies, copyContents, manifestContents, fixedListIssue }) {
+  // The fixed list on the linked issue (issue #43) comes first: nothing below can pass a marked PR without the owner.
+  const mark = fixedListMark(fixedListIssue);
+  if (mark.marked) return { risk: 'normal', reasons: [mark.why], agentWhy: mark.why };
   const copy = approvedCopy({ list: approvedCopies, files, contents: copyContents });
   if (copy.ok) return { risk: 'low', reasons: copy.reasons, agentWhy: null };
   const protectedPaths = files.flatMap(pathsOf).filter(isProtected);
@@ -566,15 +675,12 @@ function classify({ author, title, labels, files, commitAuthors = [], headRef, p
       : { risk: 'normal', reasons: ['dependency change that is not a pure Dependabot patch bump'], agentWhy: 'dependency change that is not a pure Dependabot patch bump' };
   }
   // `.ops.yml` lists (issue #26), checked on both paths of a rename. A
-  // pivotal_paths file is risk:normal whatever its type; a sensitive_paths file
+  // pivotal_paths file is risk:normal whatever its type, and whatever
+  // pivotal_spec_check says (decision 0026; issue #43); a sensitive_paths file
   // is never risk:low and falls to risk:checked or risk:normal below.
   const names = files.flatMap(pathsOf);
   const pivotal = names.filter((n) => matchesAny(n, policy?.pivotal || [])).map((n) => `pivotal path ${n}`);
-  // Trial (issue #31): where the repo set pivotal_spec_check and the linked issue names an approved spec, a pivotal
-  // file does not settle the tier here. It is still never risk:low or risk:agent: it falls to agentSafe below, which
-  // lists it as a reason, and only the checked tier may accept that reason. Everywhere else, as before.
-  const pivotalToCheck = pivotal.length > 0 && pivotalByCheck(policy, issue);
-  if (pivotal.length && !pivotalToCheck) return { risk: 'normal', reasons: pivotal, agentWhy: pivotal[0] };
+  if (pivotal.length) return { risk: 'normal', reasons: pivotal, agentWhy: pivotal[0] };
   const sensitive = names.filter((n) => matchesAny(n, policy?.sensitive || [])).map((n) => `sensitive path ${n}`);
   if (labels.includes('type:dead-code')) {
     const onlyDeletes = files.every((f) => f.status !== 'removed' && f.additions === 0);
@@ -588,7 +694,7 @@ function classify({ author, title, labels, files, commitAuthors = [], headRef, p
   const safe = agentSafe({ headRef, files, policy, issue, manifestContents });
   if (safe.ok) return { risk: 'agent', reasons: [safe.why], agentWhy: null };
   // risk:checked: reasons are the rules that put it there, all from the allowlist.
-  if (checkedTier(safe, policy, issue)) return { risk: 'checked', reasons: [...new Set(safe.reasons.map((r) => r.why))], agentWhy: safe.why };
+  if (checkedTier(safe, policy)) return { risk: 'checked', reasons: [...new Set(safe.reasons.map((r) => r.why))], agentWhy: safe.why };
   return { risk: 'normal', reasons: [...new Set([...blockers, ...pivotal, ...sensitive, safe.why])], agentWhy: safe.why };
 }
 
@@ -1079,4 +1185,4 @@ function decide(input) {
   return { risk, reasons, agentWhy, review, secondReview: second, overridden, approved, carried, check, ruling: ruling?.result ?? null, settled, state, description };
 }
 
-module.exports = { scriptsOnlyManifest, manifestReadPlan, specPathOf, specApproved, pivotalByCheck, touchesPivotal, checkVerdict, rulingVerdict, rulingCovers, markerLine, VERDICT_MARKERS, CHECKABLE_REASONS, approvedListError, approvedCopyPlan, approvedCopy, decodeContent, copyHash, ACTIONS_BOT, codexFindingsAnswered, secondReview, pathsOf, countTestLines, countPrTestLines, REMOVED_TEST_LINE, parseOpsPolicy, globToRegExp, linkedIssue, agentSafe, classify, classifyFile, isPatchBump, verdictFor, reviewState, humanApproved, reviewOverridden, approvalEvent, updateChain, carryCandidate, patchDiff, diffHeaders, headDiff, carriedApproval, UNREADABLE, carriedNote, decide };
+module.exports = { scriptsOnlyManifest, manifestReadPlan, specPathOf, specApproved, touchesPivotal, fixedListMark, fixedListItems, FIXED_LIST_BODY_MAX, needsLabelHistory, FIXED_LIST_LABEL, FIXED_LIST_LABEL_SINCE, labelledSinceCutOver, isFixedListLabel, checkVerdict, rulingVerdict, rulingCovers, markerLine, VERDICT_MARKERS, CHECKABLE_REASONS, approvedListError, approvedCopyPlan, approvedCopy, decodeContent, copyHash, ACTIONS_BOT, codexFindingsAnswered, secondReview, pathsOf, countTestLines, countPrTestLines, REMOVED_TEST_LINE, parseOpsPolicy, globToRegExp, linkedIssue, agentSafe, classify, classifyFile, isPatchBump, verdictFor, reviewState, humanApproved, reviewOverridden, approvalEvent, updateChain, carryCandidate, patchDiff, diffHeaders, headDiff, carriedApproval, UNREADABLE, carriedNote, decide };
