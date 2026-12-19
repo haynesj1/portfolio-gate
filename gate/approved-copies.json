@@ -3,6 +3,6 @@
     { "path": ".github/workflows/pr-gate.yml", "sha256": [] }
   ],
   "blocks": [
-    { "path": "AGENTS.md", "start": "<!-- portfolio-ops:common:start -->", "end": "<!-- portfolio-ops:common:end -->", "sha256": ["44c98b1b8251c9ae802aeafdc5b731e5f8a046e09bc5709f2f4e085cb28b3846", "7423ed3625b2c4c67c67381e96731503c8f87e0d25bbdd5b2a404d553aa13132"] }
+    { "path": "AGENTS.md", "start": "<!-- portfolio-ops:common:start -->", "end": "<!-- portfolio-ops:common:end -->", "sha256": ["840897ca65c88d7fcb06ce1ec24de0ba7b7748b981a6e676f6d9f672f5845eeb"] }
   ]
 }
