@@ -2067,6 +2067,45 @@ test('#43: a Fixed list line names its ids; a line naming none, or the words mid
   }
 });
 
+test('#43: the other ways a Fixed list line is written count too', () => {
+  const forms = {
+    heading: '## Fixed list: L6',
+    'numbered list': '1. Fixed list: L6',
+    'numbered list, parenthesis': '2) Fixed list: L6',
+    hyphenated: 'Fixed-list: L6',
+    'no-break space': 'Fixed list: L6',
+    'double space': 'Fixed  list: L6',
+    'full-width colon': 'Fixed list： L6',
+    'space in the id': 'Fixed list: L 6',
+    'table row': '| Fixed list | L6 |',
+    'table row, bold with colon': '| **Fixed list:** | L6 |',
+    'quoted heading': '> ### Fixed list: L6',
+    'italic': '_Fixed list_: L6',
+    'after an unclosed comment opener': '<!-- Fixed list: L6',
+    'after an unclosed fence': 'Intro.\n```\nFixed list: L6',
+    'after a closed comment': '<!-- planner note -->\nFixed list: L6',
+    'after a closed fence': '```\ncode\n```\nFixed list: L6',
+  };
+  for (const [name, body] of Object.entries(forms)) assert.deepEqual(g.fixedListItems(body), ['L6'], name);
+  assert.deepEqual(g.fixedListItems('| Fixed list | L 2, L6 |'), ['L2', 'L6']);
+});
+
+test('#43: a Fixed list line inside a closed fenced block or a closed HTML comment does not count', () => {
+  for (const body of ['```\nFixed list: L6\n```', '~~~~\nFixed list: L6\n~~~~', '````md\nFixed list: L6\n````', '<!-- Fixed list: L6 -->', 'Text <!--\nFixed list: L6\n--> more']) {
+    assert.deepEqual(g.fixedListItems(body), [], body);
+  }
+  // a shorter or different closing fence does not close it, so the line counts
+  assert.deepEqual(g.fixedListItems('````\nFixed list: L6\n```'), ['L6']);
+  assert.deepEqual(g.fixedListItems('```\nFixed list: L6\n~~~'), ['L6']);
+});
+
+test('#43: the label is compared case-insensitively', () => {
+  for (const name of ['pivotal', 'Pivotal', 'PIVOTAL']) assert.equal(g.isFixedListLabel(name), true, name);
+  for (const name of [null, undefined, '', 'pivotal-x', ' pivotal', 7]) assert.equal(g.isFixedListLabel(name), false, String(name));
+  assert.equal(g.fixedListMark(readIssue({ labels: ['Pivotal'] })).marked, true);
+  assert.equal(g.needsLabelHistory(readIssue({ labels: ['PIVOTAL'] })), false);
+});
+
 test('#43: fixedListMark: no linked issue marks nothing; an unreadable issue or history marks', () => {
   for (const none of [null, undefined]) assert.deepEqual(g.fixedListMark(none), { marked: false, why: null, items: [] });
   assert.deepEqual(g.fixedListMark(readIssue()), { marked: false, why: null, items: [] });

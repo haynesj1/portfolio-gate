@@ -95,7 +95,7 @@ __GATE_JS__
               if (gate.needsLabelHistory(fixedListIssue)) {
                 try {
                   const events = await github.paginate(github.rest.issues.listEvents, { owner, repo, issue_number: issueNumber, per_page: 100 });
-                  if (Array.isArray(events)) fixedListIssue.pivotalEver = events.some((e) => e?.event === 'labeled' && e.label?.name === gate.FIXED_LIST_LABEL);
+                  if (Array.isArray(events)) fixedListIssue.pivotalEver = events.some((e) => e?.event === 'labeled' && gate.isFixedListLabel(e.label?.name));
                 } catch (e) { core.info(`events of linked issue #${issueNumber} not readable: ${e.status || e.message}`); }
               }
               const issue = policy?.agentSafe ? linked : null;

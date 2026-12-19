@@ -328,11 +328,36 @@ const touchesPivotal = (files, policy) => (files || []).flatMap(pathsOf).some((n
 // `L<n>`, or could not be read. A `Fixed list:` line naming no id (such as `Fixed list: none`) marks nothing.
 // Returns { marked, why, items }.
 const FIXED_LIST_LABEL = 'pivotal';
-const FIXED_LIST_LINE = /^[ \t>]*(?:[-*+][ \t]+)?[*_]*fixed list[*_]*[ \t]*:[*_]*[ \t]*(.*)$/gim;
+// Label names compare case-insensitively (GitHub treats `Pivotal` and `pivotal` as one label).
+const isFixedListLabel = (name) => typeof name === 'string' && name.toLowerCase() === FIXED_LIST_LABEL;
+// A `Fixed list` line, read generously: when unsure, it counts. Before the words, any of: spaces, quote marks
+// (`>`), an unclosed `<!--`, heading marks (`#`), a table cell (`|`), a list marker (`-`, `*`, `+`, `1.`, `1)`),
+// bold or italic marks. Between the words, any spaces (a no-break space included) or a hyphen. Then a colon (or a full-width one) or a table cell
+// border, and the rest of the line, where each `L<n>` (`L6`, `L 6`, `L06`) is an id.
+const FIXED_LIST_LINE = /^(?:[\s>#|*_+-]|\d+[.)]|<!--)*fixed[\s\u00a0-]*list[\s\u00a0*_]*[:\uff1a|](.*)$/gim;
+const FIXED_LIST_ID = /\bL[ \t\u00a0]*(\d+)\b/gi;
+// The body without what Markdown never shows: HTML comments that are closed, and fenced code blocks that are closed
+// (``` or ~~~, the closing fence of the same kind and at least as long). An unclosed comment or fence hides nothing,
+// so a mark is never lost to a stray marker.
+function shownText(body) {
+  const text = String(body || '').replace(/<!--[\s\S]*?-->/g, '');
+  const lines = text.split(/\r\n|\r|\n/);
+  const hidden = new Set();
+  for (let i = 0; i < lines.length; i++) {
+    const open = /^ {0,3}(`{3,}|~{3,})/.exec(lines[i]);
+    if (!open) continue;
+    const fence = open[1];
+    const close = lines.findIndex((l, j) => j > i && new RegExp(`^ {0,3}${fence[0] === '`' ? '`' : '~'}{${fence.length},}[ \\t]*$`).test(l));
+    if (close === -1) continue;
+    for (let j = i; j <= close; j++) hidden.add(j);
+    i = close;
+  }
+  return lines.filter((_, i) => !hidden.has(i)).join('\n');
+}
 function fixedListItems(body) {
   const items = [];
-  for (const m of String(body || '').matchAll(FIXED_LIST_LINE)) {
-    for (const id of m[1].matchAll(/\bL(\d+)\b/gi)) { const v = `L${Number(id[1])}`; if (!items.includes(v)) items.push(v); }
+  for (const m of shownText(body).matchAll(FIXED_LIST_LINE)) {
+    for (const id of m[1].matchAll(FIXED_LIST_ID)) { const v = `L${Number(id[1])}`; if (!items.includes(v)) items.push(v); }
   }
   return items;
 }
@@ -345,13 +370,13 @@ function fixedListMark(linked) {
   const items = fixedListItems(linked.body);
   const named = items.length ? ` ${items.join(', ')}` : '';
   if (!labels) return { marked: true, why: `fixed list: labels of linked issue #${n} not readable`, items };
-  if (items.length || labels.includes(FIXED_LIST_LABEL) || linked.pivotalEver === true) return { marked: true, why: `fixed list${named}: linked issue #${n}`, items };
+  if (items.length || labels.some(isFixedListLabel) || linked.pivotalEver === true) return { marked: true, why: `fixed list${named}: linked issue #${n}`, items };
   if (linked.pivotalEver !== false) return { marked: true, why: `fixed list: label history of linked issue #${n} not readable`, items };
   return none;
 }
 // Does the workflow still need the issue's event history to decide? Only when the issue it read shows no mark.
 const needsLabelHistory = (linked) => isPlainObject(linked) && linked.read === true && Array.isArray(linked.labels)
-  && !linked.labels.includes(FIXED_LIST_LABEL) && !fixedListItems(linked.body).length;
+  && !linked.labels.some(isFixedListLabel) && !fixedListItems(linked.body).length;
 
 // The issue an agent PR implements: from a `claude/<n>` or `codex/<n>` branch,
 // else the first `Closes #n` in the body.
@@ -1119,4 +1144,4 @@ function decide(input) {
   return { risk, reasons, agentWhy, review, secondReview: second, overridden, approved, carried, check, ruling: ruling?.result ?? null, settled, state, description };
 }
 
-module.exports = { scriptsOnlyManifest, manifestReadPlan, specPathOf, specApproved, touchesPivotal, fixedListMark, fixedListItems, needsLabelHistory, FIXED_LIST_LABEL, checkVerdict, rulingVerdict, rulingCovers, markerLine, VERDICT_MARKERS, CHECKABLE_REASONS, approvedListError, approvedCopyPlan, approvedCopy, decodeContent, copyHash, ACTIONS_BOT, codexFindingsAnswered, secondReview, pathsOf, countTestLines, countPrTestLines, REMOVED_TEST_LINE, parseOpsPolicy, globToRegExp, linkedIssue, agentSafe, classify, classifyFile, isPatchBump, verdictFor, reviewState, humanApproved, reviewOverridden, approvalEvent, updateChain, carryCandidate, patchDiff, diffHeaders, headDiff, carriedApproval, UNREADABLE, carriedNote, decide };
+module.exports = { scriptsOnlyManifest, manifestReadPlan, specPathOf, specApproved, touchesPivotal, fixedListMark, fixedListItems, needsLabelHistory, FIXED_LIST_LABEL, isFixedListLabel, checkVerdict, rulingVerdict, rulingCovers, markerLine, VERDICT_MARKERS, CHECKABLE_REASONS, approvedListError, approvedCopyPlan, approvedCopy, decodeContent, copyHash, ACTIONS_BOT, codexFindingsAnswered, secondReview, pathsOf, countTestLines, countPrTestLines, REMOVED_TEST_LINE, parseOpsPolicy, globToRegExp, linkedIssue, agentSafe, classify, classifyFile, isPatchBump, verdictFor, reviewState, humanApproved, reviewOverridden, approvalEvent, updateChain, carryCandidate, patchDiff, diffHeaders, headDiff, carriedApproval, UNREADABLE, carriedNote, decide };

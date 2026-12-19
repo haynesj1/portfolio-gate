@@ -1062,6 +1062,13 @@ test('workflow: taking pivotal off the issue does not clear the mark (#43)', asy
   await h.run();
   assert.deepEqual([h.gate().state, h.gate().description], ['pending', `${WAIT43}fixed list: linked issue #7`]);
   assert.deepEqual(h.added, ['risk:normal']);
+  // the history is read case-insensitively, as is the label on the issue
+  const upper = markPr({ issueEvents: [{ ...pivotalEvent('labeled'), label: { name: 'Pivotal' } }] });
+  await upper.run();
+  assert.equal(upper.gate().description, `${WAIT43}fixed list: linked issue #7`);
+  const now = markPr({ issue: { number: 7, state: 'open', labels: [{ name: 'PIVOTAL' }], body: '' } });
+  await now.run();
+  assert.deepEqual([now.gate().description, now.issueEventReads], [`${WAIT43}fixed list: linked issue #7`, []]);
 });
 
 test('workflow: an issue or history that cannot be read marks the PR (#43)', async () => {
