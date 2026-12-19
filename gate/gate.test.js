@@ -1871,3 +1871,186 @@ test('#34 (third Codex P2 on #35): any package-manager or installer word holds, 
   // The same holds for a script the changed one runs: an unchanged `yarn --frozen-lockfile` reached through `npm run`.
   hold('npm run setup', 'reaches bare yarn', { setup: 'yarn --frozen-lockfile' });
 });
+
+// ---- S2 (issue #41): an approval survives an update from the base branch ------
+const SA = 'a'.repeat(40); // the head the owner approved
+const SB = 'b'.repeat(40); // a base-branch commit merged in
+const SB2 = '9'.repeat(40); // a later base-branch commit merged in
+const SM = 'c'.repeat(40); // the merge of SB into SA
+const SM2 = 'd'.repeat(40); // the merge of SB2 into SM
+const S0 = '0'.repeat(40); // SA's parent, on the base
+const cm = (sha, ...parents) => ({ sha, parents });
+const dfile = (filename = 'src/app.ts', patch = '@@ -1,1 +1,1 @@\n-a\n+b', extra = {}) => ({ filename, status: 'modified', patch, additions: 1, deletions: 1, changes: 2, ...extra });
+// A raw diff (compare, `diff` media type): [name, mode line(s)] per file, with one hunk each.
+const rawOf = (...files) => files.map(([name, head = 'index 1111111..2222222 100644']) => `diff --git a/${name} b/${name}\n${head}\n--- a/${name}\n+++ b/${name}\n@@ -1,1 +1,1 @@\n-a\n+b`).join('\n') + '\n';
+const hd = (files = [dfile()], raw = rawOf(...files.map((x) => [x.filename]))) => g.headDiff({ files }, raw);
+const diffOk = hd();
+const carryIn = (over = {}) => ({
+  ...base, headSha: SM, feedback: [codex(SM)], labels: ['human-approved'], headAdoptedAt: '2026-11-06T11:00:00Z',
+  labelEvents: [label('2026-11-06T10:00:00Z')],
+  carry: { from: SA, adoptedAt: '2026-11-06T09:00:00Z', approvedAt: '2026-11-06T10:00:00Z', merges: [{ sha: SM, first: SA, other: SB, otherOnBase: true }], diffs: [diffOk, diffOk], baseRef: 'main', ...over },
+});
+const CARRIED = 'human-approved and reviewed — agent-safe tier not enabled for this repo; approved at aaaaaaa, since then only updates from main';
+
+test('S2 updateChain: walks merges of a non-PR commit back along first parents, nearest first', () => {
+  const commits = [cm(SA, S0), cm(SM, SA, SB), cm(SM2, SM, SB2)];
+  assert.deepEqual(g.updateChain({ headSha: SM2, commits }), [{ sha: SM2, first: SM, other: SB2 }, { sha: SM, first: SA, other: SB }]);
+  assert.deepEqual(g.updateChain({ headSha: SM, commits }), [{ sha: SM, first: SA, other: SB }]);
+  // The head is not a merge (a real change after the update), or not a SHA: nothing.
+  assert.deepEqual(g.updateChain({ headSha: SA, commits }), []);
+  assert.deepEqual(g.updateChain({ headSha: 'H', commits }), []);
+  // Merged the wrong way round (first parent from the base), or the other parent is a commit of this PR
+  // (a merge of some other branch's commits already in the PR): not an update.
+  assert.deepEqual(g.updateChain({ headSha: SM, commits: [cm(SA, S0), cm(SM, SB, SA)] }), []);
+  assert.deepEqual(g.updateChain({ headSha: SM, commits: [cm(SA, S0), cm(SB, S0), cm(SM, SA, SB)] }), []);
+  // An octopus merge, a missing commit, or a commit list that may be cut off (250): nothing.
+  assert.deepEqual(g.updateChain({ headSha: SM, commits: [cm(SA, S0), cm(SM, SA, SB, SB2)] }), []);
+  assert.deepEqual(g.updateChain({ headSha: SM, commits: [cm(SM, SA, SB)] }), []);
+  const many = [...Array.from({ length: 248 }, (_, i) => cm(i.toString(16).padStart(40, 'e'), S0)), cm(SA, S0), cm(SM, SA, SB)];
+  assert.deepEqual(g.updateChain({ headSha: SM, commits: many }), []);
+  assert.equal(g.updateChain({ headSha: SM, commits: many.slice(1) }).length, 1);
+  // At most ten updates are walked.
+  const shas = Array.from({ length: 13 }, (_, i) => (i + 1).toString(16).padStart(40, '1'));
+  const longChain = [cm(shas[0], S0), ...shas.slice(1).map((s, i) => cm(s, shas[i], (i + 1).toString(16).padStart(40, '7')))];
+  assert.equal(g.updateChain({ headSha: shas[12], commits: longChain }).length, 10);
+});
+
+test('S2 carryCandidate: the nearest earlier head adopted before the approval', () => {
+  const chain = [{ sha: SM2, first: SM, other: SB2 }, { sha: SM, first: SA, other: SB }];
+  const at = '2026-11-06T10:00:00Z';
+  assert.deepEqual(g.carryCandidate({ chain, adoptions: new Map([[SM, '2026-11-06T10:30:00Z'], [SA, '2026-11-06T09:00:00Z']]), approvedAt: at }), { index: 1, from: SA, adoptedAt: '2026-11-06T09:00:00Z' });
+  assert.deepEqual(g.carryCandidate({ chain, adoptions: new Map([[SM, '2026-11-06T09:30:00Z'], [SA, '2026-11-06T09:00:00Z']]), approvedAt: at }), { index: 0, from: SM, adoptedAt: '2026-11-06T09:30:00Z' });
+  // Never this PR's head (no run), adopted after the approval, or an unreadable time: no candidate.
+  assert.equal(g.carryCandidate({ chain, adoptions: new Map([[SM, null]]), approvedAt: at }), null);
+  assert.equal(g.carryCandidate({ chain, adoptions: new Map([[SA, '2026-11-06T10:00:00Z']]), approvedAt: at }), null);
+  assert.equal(g.carryCandidate({ chain, adoptions: new Map([[SM, 'soon'], [SA, '2026-11-06T09:00:00Z']]), approvedAt: at }), null);
+  assert.equal(g.carryCandidate({ chain, adoptions: new Map([[SA, '2026-11-06T09:00:00Z']]), approvedAt: 'later' }), null);
+});
+
+test('S2 patchDiff: exact per-file diff, or null when it may be incomplete', () => {
+  assert.deepEqual(g.patchDiff({ files: [dfile('b.ts'), dfile('a.ts')] }).map((x) => x[0]), ['a.ts', 'b.ts']);
+  // A rename with no change at all has no patch and is kept; any other file with no patch is not.
+  assert.deepEqual(g.patchDiff({ files: [{ filename: 'n.ts', previous_filename: 'o.ts', status: 'renamed', additions: 0, deletions: 0, changes: 0 }] }), [['n.ts', 'o.ts', 'renamed', '']]);
+  for (const [why, data] of [
+    ['no data', null], ['no file list', {}],
+    ['300 files: may be cut off', { files: Array.from({ length: 300 }, (_, i) => dfile(`f${i}.ts`)) }],
+    ['no patch (binary, too large)', { files: [dfile('img.png', undefined, { additions: 0, deletions: 0, changes: 0 })] }],
+    ['empty patch', { files: [dfile('a.ts', '')] }],
+    ['a patch cut short', { files: [dfile('a.ts', '@@ -1,2 +1,2 @@\n-a', { additions: 1, deletions: 1 })] }],
+    ['counts that do not add up', { files: [dfile('a.ts', '@@ -1,1 +1,2 @@\n-a\n+b\n+c')] }],
+    ['no name', { files: [{ status: 'modified', patch: '+x', additions: 1, deletions: 0 }] }],
+  ]) assert.equal(g.patchDiff(data), null, why);
+  assert.equal(g.patchDiff({ files: Array.from({ length: 299 }, (_, i) => dfile(`f${i}.ts`)) }).length, 299);
+});
+
+test('S2 carriedApproval: an update from the base with the same diff keeps the approval, and the status says so', () => {
+  assert.deepEqual(g.carriedApproval(carryIn()), { from: SA, baseRef: 'main' });
+  const r = g.decide(carryIn());
+  assert.equal(r.state, 'success');
+  assert.equal(r.approved, true);
+  assert.equal(r.description, CARRIED);
+  // portfolio-ops lib/gate-texts.js reads a fixed text exactly or followed by " — ": the fixed text is unchanged.
+  // The reason the PR needed the owner comes first (lib/approvals-week.js groups by its start), then the note.
+  assert.ok(r.description.startsWith('human-approved and reviewed — '));
+  // A long reason is shortened (a path from the left); the note is kept whole, within 140 characters.
+  const long = g.decide({ ...carryIn(), files: [f(`docs/decisions/${'x'.repeat(120)}.md`)] }).description;
+  assert.ok(long.length <= 140, long);
+  assert.match(long, /^human-approved and reviewed — protected path …x+\.md; approved at aaaaaaa, since then only updates from main$/);
+  // A base branch name too long to fit beside the fixed text: the note alone, cut to fit.
+  const huge = g.decide({ ...carryIn(), carry: { ...carryIn().carry, baseRef: 'b'.repeat(150) } }).description;
+  assert.ok(huge.length <= 140 && huge.startsWith('human-approved and reviewed — approved at aaaaaaa, since then only updates from bbb'), huge);
+  // Two updates in a row, from a base branch that is not main: the branch is named.
+  const chain2 = { ...carryIn(), headSha: SM2, feedback: [codex(SM2)], carry: { ...carryIn().carry, merges: [{ sha: SM2, first: SM, other: SB2, otherOnBase: true }, { sha: SM, first: SA, other: SB, otherOnBase: true }], diffs: [diffOk, diffOk, diffOk], baseRef: 'release/1' } };
+  assert.equal(g.decide(chain2).description, 'human-approved and reviewed — agent-safe tier not enabled for this repo; approved at aaaaaaa, since then only updates from release/1');
+});
+
+test('S2 carriedApproval: every fail-closed case keeps "approval predates this commit"', () => {
+  const ci = carryIn().carry;
+  const cases = [
+    ['no evidence read', { carry: null }],
+    ['the diff changed (a real change, or a merge with hand edits)', { carry: { ...ci, diffs: [hd([dfile('src/app.ts', '@@ -1,1 +1,1 @@\n-a\n+c')]), diffOk] } }],
+    ['a file added by the merge (an evil merge)', { carry: { ...ci, diffs: [hd([dfile(), dfile('src/extra.ts')]), diffOk] } }],
+    ['a file made executable by the merge', { carry: { ...ci, diffs: [hd([dfile()], rawOf(['src/app.ts', 'old mode 100644\nnew mode 100755\nindex 1111111..2222222'])), diffOk] } }],
+    ['a file swapped for a symlink', { carry: { ...ci, diffs: [hd([dfile()], rawOf(['src/app.ts', 'index 1111111..2222222 120000'])), diffOk] } }],
+    ['the earlier diff unreadable', { carry: { ...ci, diffs: [diffOk, null] } }],
+    ['the head diff unreadable', { carry: { ...ci, diffs: [null, diffOk] } }],
+    ['a diff missing for a head', { carry: { ...ci, diffs: [diffOk] } }],
+    ['a base branch change after the earlier head was adopted', { baseRefChangedTimes: ['2026-11-06T09:30:00Z'] }],
+    ['a base branch change after the approval', { baseRefChangedTimes: ['2026-11-06T10:30:00Z'] }],
+    ['the other parent not on the base', { carry: { ...ci, merges: [{ ...ci.merges[0], otherOnBase: false }] } }],
+    ['the base check unread', { carry: { ...ci, merges: [{ ...ci.merges[0], otherOnBase: undefined }] } }],
+    ['no merges', { carry: { ...ci, merges: [] } }],
+    ['merges not starting at the head', { carry: { ...ci, merges: [{ ...ci.merges[0], sha: SM2 }] } }],
+    ['a broken chain', { headSha: SM2, feedback: [codex(SM2)], carry: { ...ci, merges: [{ sha: SM2, first: SB2, other: SB, otherOnBase: true }, ci.merges[0]] } }],
+    ['a force push after the earlier head was adopted', { forcePushTimes: ['2026-11-06T09:30:00Z'] }],
+    ['a force push after the approval', { forcePushTimes: ['2026-11-06T10:30:00Z'] }],
+    ['a force push with no readable time', { forcePushTimes: ['?'] }],
+    ['approval before the earlier head was adopted', { carry: { ...ci, adoptedAt: '2026-11-06T10:00:00Z' } }],
+    ['no adoption time', { carry: { ...ci, adoptedAt: undefined } }],
+    ['the evidence is for another approval', { carry: { ...ci, approvedAt: '2026-11-06T09:59:00Z' } }],
+    ['label added via an app', { labelEvents: [label('2026-11-06T10:00:00Z', { viaApp: true })] }],
+    ['label by someone else', { labelEvents: [label('2026-11-06T10:00:00Z', { actor: 'someone' })] }],
+    ['label no longer on the PR', { labels: [] }],
+    ['earlier head not a SHA', { carry: { ...ci, from: 'A', merges: [{ ...ci.merges[0], first: 'A' }] } }],
+    ['no base branch name', { carry: { ...ci, baseRef: '' } }],
+  ];
+  for (const [why, over] of cases) {
+    const input = { ...carryIn(), ...over };
+    assert.equal(g.carriedApproval(input), null, why);
+    const r = g.decide(input);
+    assert.equal(r.approved, false, why);
+    assert.equal(r.state, 'pending', why);
+    if (input.labels.includes('human-approved')) assert.ok(r.description.startsWith('risk:normal: approval predates this commit; remove and re-add human-approved'), why);
+  }
+});
+
+test('S2: a direct approval of the head needs no carry; review:override is never carried; risk:checked names both reasons', () => {
+  // Approved at this head: the plain text, whatever the carry evidence says.
+  assert.match(g.decide(carryIn({ diffs: [null, diffOk] })).description, /^risk:normal: approval predates this commit/);
+  assert.equal(g.decide({ ...carryIn(), headAdoptedAt: '2026-11-06T09:30:00Z' }).description, 'human-approved and reviewed');
+  assert.equal(g.decide({ ...carryIn(), headAdoptedAt: '2026-11-06T09:30:00Z' }).carried, null);
+  // review:override given at the earlier head does not overrule findings on the new head.
+  const ov = { event: 'labeled', label: 'review:override', actor: OWNER, viaApp: false, at: '2026-11-06T10:00:00Z' };
+  const blocked = g.decide({ ...carryIn(), feedback: [codex(SM, true)], labels: ['human-approved', 'review:override'], labelEvents: [label('2026-11-06T10:00:00Z'), ov] });
+  assert.equal(blocked.state, 'failure');
+  // risk:checked: the carry note, then the tier's reason.
+  const checked = { ...sensitivePr, ...carryIn(), files: sensitivePr.files };
+  assert.equal(g.decide(checked).description, `risk:checked: human-approved and reviewed — ${SENS}; approved at aaaaaaa, since then only updates from main`);
+});
+
+test('S2 diffHeaders: file modes and types from the raw diff, blob SHAs ignored, null when it may be incomplete', () => {
+  // The same file, the blob SHAs changed by the base: the same headers.
+  assert.deepEqual(g.diffHeaders(rawOf(['a.ts', 'index 1111111..2222222 100644']), 1), g.diffHeaders(rawOf(['a.ts', 'index 3333333..4444444 100644']), 1));
+  // Executable bit, symlink, new file mode: different headers.
+  const plain = g.diffHeaders(rawOf(['a.ts']), 1);
+  for (const head of ['index 1111111..2222222 100755', 'index 1111111..2222222 120000', 'old mode 100644\nnew mode 100755\nindex 1111111..2222222', 'new file mode 100644\nindex 0000000..2222222']) {
+    assert.notDeepEqual(g.diffHeaders(rawOf(['a.ts', head]), 1), plain, head);
+  }
+  // A swap to a symlink that git shows as a delete and an add: two sections for one JSON file, so null.
+  assert.equal(g.diffHeaders(rawOf(['a.ts', 'deleted file mode 100644\nindex 1111111..0000000'], ['a.ts', 'new file mode 120000\nindex 0000000..2222222']), 1), null);
+  assert.equal(g.diffHeaders('', 0), null);
+  assert.equal(g.diffHeaders(null, 0), null);
+  assert.equal(g.diffHeaders(rawOf(['a.ts'], ['b.ts']), 1), null, 'cut or extra file');
+  assert.equal(g.diffHeaders(rawOf(['a.ts']), 2), null, 'a file missing');
+  assert.equal(g.diffHeaders('diff --git a/i.png b/i.png\nindex 1..2 100644\nBinary files a/i.png and b/i.png differ\n', 1), null, 'binary');
+  // headDiff needs both halves.
+  assert.equal(g.headDiff({ files: [dfile()] }, null), null);
+  assert.equal(g.headDiff({}, rawOf(['src/app.ts'])), null);
+});
+
+test('S2: a carried approval does not stand in for a missing Claude review of a Codex PR', () => {
+  const codexPr = { ...carryIn(), headRef: 'codex/7' };
+  const r = g.decide(codexPr);
+  assert.equal(r.approved, true);
+  assert.equal(r.state, 'pending');
+  assert.equal(r.description, 'Codex PR: waiting for the Claude review of this commit');
+  // A direct approval of this commit still does, as before.
+  assert.equal(g.decide({ ...codexPr, headAdoptedAt: '2026-11-06T09:30:00Z' }).state, 'success');
+  // With the Claude review of the head, the carried approval passes it.
+  assert.equal(g.decide({ ...codexPr, feedback: [codex(SM), claudeVerdict(SM)] }).state, 'success');
+});
+
+test('S2 carryCandidate: a failed adoption read stops the search', () => {
+  const chain = [{ sha: SM2, first: SM, other: SB2 }, { sha: SM, first: SA, other: SB }];
+  assert.equal(g.carryCandidate({ chain, adoptions: new Map([[SM, g.UNREADABLE], [SA, '2026-11-06T09:00:00Z']]), approvedAt: '2026-11-06T10:00:00Z' }), null);
+});

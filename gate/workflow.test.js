@@ -24,16 +24,16 @@ const labelled = (at, extra = {}) => ({ event: 'labeled', label: { name: 'human-
 const run = (sha, at, pr = 1, path = '.github/workflows/pr-gate.yml') => ({ head_sha: sha, created_at: at, path, pull_requests: [{ number: pr }] });
 const code = [{ filename: 'src/app.ts', status: 'modified', patch: '+x', additions: 1 }];
 
-function harness({ headSha = 'H', event = 'pull_request_target', action = 'synchronize', files = code, comments = [], timeline = [], runs = [], labels = [], headRef = 'feature', ops = null, issue = null, openPrs = [], issueEvent = null, pushRef = undefined, reviewComments = [], baseSha = 'BASE', contents = {}, mergeBase = undefined }) {
-  const written = []; const added = []; const removed = []; const summary = []; const seenRefs = []; const contentReads = []; const compares = [];
+function harness({ headSha = 'H', event = 'pull_request_target', action = 'synchronize', files = code, comments = [], timeline = [], runs = [], labels = [], headRef = 'feature', ops = null, issue = null, openPrs = [], issueEvent = null, pushRef = undefined, reviewComments = [], baseSha = 'BASE', contents = {}, mergeBase = undefined, commits = [{ author: { login: OWNER } }], baseRef = 'main', baseTip = undefined, compareData = {}, rawDiffs = {} }) {
+  const written = []; const added = []; const removed = []; const summary = []; const seenRefs = []; const contentReads = []; const compares = []; const refReads = []; const runReads = [];
   const github = {
     paginate: async (fn, args) => fn(args),
     rest: {
       pulls: {
-        get: async () => ({ data: { state: 'open', draft: false, title: 't', body: '', user: { login: OWNER }, labels: labels.map((name) => ({ name })), head: { sha: headSha, ref: headRef }, base: { sha: baseSha, repo: { default_branch: 'main' } } } }),
+        get: async () => ({ data: { state: 'open', draft: false, title: 't', body: '', user: { login: OWNER }, labels: labels.map((name) => ({ name })), head: { sha: headSha, ref: headRef }, base: { sha: baseSha, ref: baseRef, repo: { default_branch: 'main' } } } }),
         listFiles: async () => files,
         list: async () => openPrs,
-        listCommits: async () => [{ author: { login: OWNER } }],
+        listCommits: async () => commits,
         listReviews: async () => [],
         listReviewComments: async () => reviewComments,
       },
@@ -47,8 +47,19 @@ function harness({ headSha = 'H', event = 'pull_request_target', action = 'synch
       repos: {
         createCommitStatus: async (s) => written.push(s),
         // The merge base (#34): mergeBase is the SHA to return; undefined fails the call.
-        compareCommitsWithBasehead: async ({ basehead }) => {
+        // compareData: basehead -> compare response data (S2, #41), used before mergeBase.
+        // rawDiffs: basehead -> raw diff text for the `diff` media type (S2, #41); absent or null fails the call.
+        compareCommitsWithBasehead: async ({ basehead, mediaType }) => {
+          if (mediaType?.format === 'diff') {
+            compares.push(`${basehead} (diff)`);
+            if (rawDiffs[basehead] == null) throw Object.assign(new Error('nf'), { status: 404 });
+            return { data: rawDiffs[basehead] };
+          }
           compares.push(basehead);
+          if (Object.hasOwn(compareData, basehead)) {
+            if (compareData[basehead] === null) throw Object.assign(new Error('nf'), { status: 404 });
+            return { data: compareData[basehead] };
+          }
           if (mergeBase === undefined) throw Object.assign(new Error('nf'), { status: 404 });
           return { data: { merge_base_commit: { sha: mergeBase } } };
         },
@@ -64,7 +75,9 @@ function harness({ headSha = 'H', event = 'pull_request_target', action = 'synch
           }
           if (!ops) throw Object.assign(new Error('nf'), { status: 404 }); seenRefs.push(ref); return { data: { content: Buffer.from(ops).toString('base64') } }; },
       },
-      actions: { listWorkflowRunsForRepo: async ({ head_sha: sha, event: ev }) => runs.filter((r) => r.head_sha === sha && ev === 'pull_request_target') },
+      actions: { listWorkflowRunsForRepo: async ({ head_sha: sha, event: ev }) => { runReads.push(sha); return runs.filter((r) => r.head_sha === sha && ev === 'pull_request_target'); } },
+      // The base branch tip (S2, #41): baseTip undefined fails the call.
+      git: { getRef: async ({ ref }) => { refReads.push(ref); if (baseTip === undefined) throw Object.assign(new Error('nf'), { status: 404 }); return { data: { object: { sha: baseTip } } }; } },
     },
   };
   const context = {
@@ -72,7 +85,7 @@ function harness({ headSha = 'H', event = 'pull_request_target', action = 'synch
     payload: issueEvent || { action, label: action === 'labeled' ? { name: 'human-approved' } : undefined, pull_request: { number: 1, updated_at: '2026-11-06T10:00:00Z' } },
   };
   const core = { info() {}, warning() {}, summary: { addHeading() { return this; }, addList(l) { summary.push(...l); return this; }, write: async () => {} } };
-  return { github, run: () => script(github, context, core, require), written, added, removed, summary, seenRefs, contentReads, compares, gate: () => written.filter((s) => s.context === 'review-gate').at(-1) };
+  return { github, run: () => script(github, context, core, require), written, added, removed, summary, seenRefs, contentReads, compares, refReads, runReads, gate: () => written.filter((s) => s.context === 'review-gate').at(-1) };
 }
 
 test('workflow: owner approval after the head was first seen passes', async () => {
@@ -845,4 +858,152 @@ test('workflow: a nested app/package.json is read under its own path; the lock f
   await lock.run();
   assert.equal(lock.gate().description, 'risk:normal: waiting for human-approved — dependency or package-manager file app/package-lock.json');
   assert.deepEqual(lock.contentReads, [`${PJ_HEAD}:${name}`, `${PJ_MERGE}:${name}`]);
+});
+
+// ---- S2 (issue #41): an approval survives an update from the base branch ------
+const S2A = 'a'.repeat(40); // the head the owner approved
+const S2B = 'b'.repeat(40); // the base-branch commit merged in
+const S2B2 = '9'.repeat(40); // a later base-branch commit merged in
+const S2M = 'c'.repeat(40); // the merge of S2B into S2A: the new head
+const S2M2 = 'd'.repeat(40); // the merge of S2B2 into S2M
+const S2TIP = 'f'.repeat(40); // the base branch tip
+const S2P = '0'.repeat(40); // S2A's parent
+const pc = (sha, ...parents) => ({ sha, author: { login: OWNER }, parents: parents.map((p) => ({ sha: p })) });
+const s2file = (patch = '@@ -1,1 +1,1 @@\n-a\n+b', extra = {}) => ({ filename: 'src/app.ts', status: 'modified', patch, additions: 1, deletions: 1, changes: 2, ...extra });
+const s2raw = (head = 'index 1111111..2222222 100644', name = 'src/app.ts') => `diff --git a/${name} b/${name}\n${head}\n--- a/${name}\n+++ b/${name}\n@@ -1,1 +1,1 @@\n-a\n+b\n`;
+const NOT_ON = 'agent-safe tier not enabled for this repo';
+const S2_CARRIED = `human-approved and reviewed — ${NOT_ON}; approved at aaaaaaa, since then only updates from main`;
+const S2_STALE = `risk:normal: approval predates this commit; remove and re-add human-approved — ${NOT_ON}`;
+const S2_BASE = {
+  [`${S2B}...${S2TIP}`]: { status: 'ahead', behind_by: 0, ahead_by: 3 },
+  [`${S2TIP}...${S2A}`]: { status: 'diverged', files: [s2file()] },
+  [`${S2TIP}...${S2M}`]: { status: 'ahead', files: [s2file()] },
+};
+const S2_RAW = { [`${S2TIP}...${S2A}`]: s2raw('index 1111111..2222222 100644'), [`${S2TIP}...${S2M}`]: s2raw('index 3333333..4444444 100644') };
+const s2Pr = (extra = {}) => harness({
+  headSha: S2M, labels: ['human-approved'], comments: [codexComment(S2M)], baseTip: S2TIP,
+  commits: [pc(S2A, S2P), pc(S2M, S2A, S2B)],
+  runs: [run(S2A, '2026-11-06T09:00:00Z'), run(S2M, '2026-11-06T11:00:00Z')],
+  timeline: [labelled('2026-11-06T10:00:00Z')],
+  compareData: S2_BASE, rawDiffs: S2_RAW,
+  ...extra,
+});
+const ALL_READS = [`${S2B}...${S2TIP}`, `${S2TIP}...${S2M}`, `${S2TIP}...${S2M} (diff)`, `${S2TIP}...${S2A}`, `${S2TIP}...${S2A} (diff)`];
+
+test('workflow S2: an update from main with the same diff keeps the approval, says so, and repeats no read on the re-check', async () => {
+  const h = s2Pr();
+  await h.run();
+  assert.equal(h.gate().state, 'success');
+  assert.equal(h.gate().sha, S2M);
+  assert.equal(h.gate().description, S2_CARRIED);
+  // The base tip once; the earlier head's runs once (its own head's runs are read by every gather, as before);
+  // one compare per merge (other parent on the base), then a compare and a raw diff per head, all by SHA.
+  assert.deepEqual(h.refReads, ['heads/main']);
+  assert.deepEqual(h.runReads.filter((s) => s === S2A), [S2A]);
+  assert.deepEqual(h.compares, ALL_READS);
+  assert.ok(h.summary.some((l) => l.startsWith(`human-approved carried over from ${S2A}: the head since changed only by updates from main`)));
+  assert.equal(h.written.filter((x) => x.context === 'review-gate').length, 1);
+});
+
+const twoUpdates = (over = {}) => ({
+  headSha: S2M2, comments: [codexComment(S2M2)],
+  commits: [pc(S2A, S2P), pc(S2M, S2A, S2B), pc(S2M2, S2M, S2B2)],
+  runs: [run(S2A, '2026-11-06T09:00:00Z'), run(S2M, '2026-11-06T10:30:00Z'), run(S2M2, '2026-11-06T11:00:00Z')],
+  compareData: { ...S2_BASE, [`${S2B2}...${S2TIP}`]: { status: 'identical', behind_by: 0 }, [`${S2TIP}...${S2M2}`]: { files: [s2file()] } },
+  rawDiffs: { ...S2_RAW, [`${S2TIP}...${S2M2}`]: s2raw() },
+  ...over,
+});
+
+test('workflow S2: two updates in a row, from a base branch that is not main; every head on the way has the same diff', async () => {
+  const B = 'release/2';
+  const h = s2Pr(twoUpdates({ baseRef: B }));
+  await h.run();
+  assert.equal(h.gate().description, `human-approved and reviewed — ${NOT_ON}; approved at aaaaaaa, since then only updates from ${B}`);
+  assert.deepEqual(h.refReads, [`heads/${B}`]);
+  // The nearer head (S2M) was adopted after the approval, so the search goes on to S2A.
+  assert.deepEqual(h.runReads.filter((s) => s !== S2M2), [S2M, S2A]);
+  // Three heads compared: S2M2, S2M and S2A.
+  assert.equal(h.compares.filter((c) => c.endsWith('(diff)')).length, 3);
+});
+
+test('workflow S2: the head the owner may have seen is held to the same diff (Codex P1: a skipped nearer head)', async () => {
+  // S2M is an evil merge with a harmless-looking diff, and the owner labels it at 10:00; S2M2 merges the base
+  // again and its diff equals S2A's. Whether S2M's adoption is missing, comes after the label, or cannot be
+  // read, S2M's different diff stops the carry.
+  const evil = { [`${S2TIP}...${S2M}`]: { files: [s2file('@@ -1,1 +1,1 @@\n-a\n+ok')] } };
+  for (const [why, runs] of [
+    ['no run found for the nearer head', [run(S2A, '2026-11-06T09:00:00Z'), run(S2M2, '2026-11-06T11:00:00Z')]],
+    ['the nearer head adopted seconds after the label', [run(S2A, '2026-11-06T09:00:00Z'), run(S2M, '2026-11-06T10:00:05Z'), run(S2M2, '2026-11-06T11:00:00Z')]],
+  ]) {
+    const opts = twoUpdates({ runs });
+    const h = s2Pr({ ...opts, compareData: { ...opts.compareData, ...evil } });
+    await h.run();
+    assert.equal(h.gate().description, S2_STALE, why);
+    assert.ok(!h.compares.includes(`${S2TIP}...${S2A}`), why);
+  }
+  // A failed runs read on the nearer head stops before any compare.
+  const failed = s2Pr(twoUpdates());
+  const list = failed.github.rest.actions.listWorkflowRunsForRepo;
+  failed.github.rest.actions.listWorkflowRunsForRepo = async (a) => { if (a.head_sha === S2M) throw Object.assign(new Error('boom'), { status: 502 }); return list(a); };
+  await failed.run();
+  assert.equal(failed.gate().description, S2_STALE);
+  assert.deepEqual(failed.compares, []);
+});
+
+test('workflow S2: each fail-closed case keeps "approval predates this commit"', async () => {
+  const B = S2_BASE;
+  const cases = [
+    // [why, harness options, reads made]
+    ['a real change: the diff differs', { compareData: { ...B, [`${S2TIP}...${S2M}`]: { files: [s2file('@@ -1,1 +1,1 @@\n-a\n+c')] } } }, 5],
+    ['a merge with hand edits in another file (an evil merge)', { compareData: { ...B, [`${S2TIP}...${S2M}`]: { files: [s2file(), { ...s2file(), filename: 'src/extra.ts' }] } },
+      rawDiffs: { ...S2_RAW, [`${S2TIP}...${S2M}`]: s2raw() + s2raw(undefined, 'src/extra.ts') } }, 5],
+    ['conflicts resolved differently by hand', { compareData: { ...B, [`${S2TIP}...${S2M}`]: { files: [s2file('@@ -1,2 +1,2 @@\n x\n-a\n+b')] } } }, 5],
+    ['the merge made the file executable', { rawDiffs: { ...S2_RAW, [`${S2TIP}...${S2M}`]: s2raw('old mode 100644\nnew mode 100755\nindex 3333333..4444444') } }, 5],
+    ['the merge swapped the file for a symlink', { rawDiffs: { ...S2_RAW, [`${S2TIP}...${S2M}`]: s2raw('index 3333333..4444444 120000') } }, 5],
+    ['the raw diff is unreadable (too large)', { rawDiffs: { ...S2_RAW, [`${S2TIP}...${S2M}`]: null } }, 3],
+    ['the raw diff lists fewer files (cut)', { compareData: { ...B, [`${S2TIP}...${S2M}`]: { files: [s2file(), { ...s2file(), filename: 'src/x.ts' }] } } }, 3],
+    ['the other parent is not on the base (a merge of another branch)', { compareData: { ...B, [`${S2B}...${S2TIP}`]: { status: 'diverged', behind_by: 2 } } }, 1],
+    ['the base check is inconsistent (diverged)', { compareData: { ...B, [`${S2B}...${S2TIP}`]: { status: 'diverged', behind_by: 0 } } }, 1],
+    ['the base check is inconsistent (behind)', { compareData: { ...B, [`${S2B}...${S2TIP}`]: { status: 'ahead', behind_by: 1 } } }, 1],
+    ['the base check fails', { compareData: { ...B, [`${S2B}...${S2TIP}`]: null } }, 1],
+    ['the earlier diff is unreadable', { compareData: { ...B, [`${S2TIP}...${S2A}`]: null } }, 4],
+    ['the head diff is unreadable', { compareData: { ...B, [`${S2TIP}...${S2M}`]: null } }, 2],
+    ['300 files: the list may be cut off', { compareData: { ...B, [`${S2TIP}...${S2M}`]: { files: Array.from({ length: 300 }, (_, i) => ({ ...s2file(), filename: `f${i}` })) } } }, 2],
+    ['a missing patch', { compareData: { ...B, [`${S2TIP}...${S2M}`]: { files: [{ ...s2file(), patch: undefined }] } } }, 2],
+    ['a patch cut short', { compareData: { ...B, [`${S2TIP}...${S2M}`]: { files: [s2file('@@ -1,1 +1,1 @@\n-a', { additions: 1, deletions: 1 })] } } }, 2],
+    ['the base tip is unreadable', { baseTip: undefined }, 0],
+    ['a force push after the earlier head (A rewritten)', { timeline: [labelled('2026-11-06T10:00:00Z'), { event: 'head_ref_force_pushed', created_at: '2026-11-06T09:30:00Z' }] }, 0],
+    ['a force push after the approval', { timeline: [labelled('2026-11-06T10:00:00Z'), { event: 'head_ref_force_pushed', created_at: '2026-11-06T10:30:00Z' }] }, 0],
+    ['the base branch changed after the earlier head', { timeline: [labelled('2026-11-06T10:00:00Z'), { event: 'base_ref_changed', created_at: '2026-11-06T09:30:00Z' }] }, 0],
+    ['the base branch changed after the approval', { timeline: [labelled('2026-11-06T10:00:00Z'), { event: 'base_ref_changed', created_at: '2026-11-06T10:30:00Z' }] }, 0],
+    ['approval given before the earlier head was adopted', { timeline: [labelled('2026-11-06T08:00:00Z')] }, 0],
+    ['the earlier head was never this PR\'s head', { runs: [run(S2A, '2026-11-06T09:00:00Z', 7), run(S2M, '2026-11-06T11:00:00Z')] }, 0],
+    ['a real commit after the update', { headSha: 'e'.repeat(40), comments: [codexComment('e'.repeat(40))], commits: [pc(S2A, S2P), pc(S2M, S2A, S2B), pc('e'.repeat(40), S2M)] }, 0],
+    ['merged the wrong way round', { commits: [pc(S2A, S2P), pc(S2M, S2B, S2A)] }, 0],
+    ['the other parent is a commit of this PR', { commits: [pc(S2A, S2P), pc(S2B, S2P), pc(S2M, S2A, S2B)] }, 0],
+    ['250 PR commits: the list may be cut off', { commits: [...Array.from({ length: 248 }, (_, i) => pc(i.toString(16).padStart(40, 'e'), S2P)), pc(S2A, S2P), pc(S2M, S2A, S2B)] }, 0],
+  ];
+  for (const [why, extra, nReads] of cases) {
+    const h = s2Pr(extra);
+    await h.run();
+    assert.equal(h.gate().state, 'pending', why);
+    assert.equal(h.gate().description, S2_STALE, why);
+    assert.equal(h.compares.length, nReads, why);
+    assert.ok(!h.summary.some((l) => /carried over/.test(l)), why);
+  }
+  // A label added through an app, or no approval at all: nothing is read.
+  for (const [why, extra] of [['via an app', { timeline: [labelled('2026-11-06T10:00:00Z', { performed_via_github_app: { slug: 'claude' } })] }], ['no label', { labels: [] }]]) {
+    const h = s2Pr(extra);
+    await h.run();
+    assert.equal(h.gate().state, 'pending', why);
+    assert.deepEqual([h.refReads, h.compares], [[], []], why);
+  }
+});
+
+test('workflow S2: an approval of the head itself reads nothing extra', async () => {
+  const h = s2Pr({ runs: [run(S2A, '2026-11-06T08:00:00Z'), run(S2M, '2026-11-06T09:00:00Z')] });
+  await h.run();
+  assert.equal(h.gate().description, 'human-approved and reviewed');
+  assert.deepEqual([h.refReads, h.compares], [[], []]);
+  assert.ok(h.runReads.every((s) => s === S2M));
 });

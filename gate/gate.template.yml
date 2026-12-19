@@ -34,6 +34,7 @@ __GATE_JS__
             const APPROVED_COPIES = __APPROVED_COPIES__;
             const copyReads = new Map(); // `${sha}:${path}` -> decoded text or null, for this run
             const mergeBases = new Map(); // `${base sha}...${head sha}` -> merge-base SHA or null, for this run (#34)
+            const carryReads = new Map(); // S2 (#41): base tips, adoptions and compares, by branch or SHA, for this run
             const { owner, repo } = context.repo;
             // Reads every input the gate decides on, fresh from GitHub.
             async function gather(number) {
@@ -58,12 +59,15 @@ __GATE_JS__
               const labelEvents = timeline.filter((e) => e.event === 'labeled' || e.event === 'unlabeled')
                 .map((e) => ({ event: e.event, label: e.label?.name, actor: e.actor?.login, viaApp: !!e.performed_via_github_app, at: e.created_at }));
               const forcePushTimes = timeline.filter((e) => e.event === 'head_ref_force_pushed').map((e) => e.created_at);
+              // Changes of the PR's base branch (S2, #41): a carried approval never spans one.
+              const baseRefChangedTimes = timeline.filter((e) => e.event === 'base_ref_changed').map((e) => e.created_at);
               // When this PR adopted its head: the earliest pr-gate run GitHub recorded
               // for this PR and SHA (this run included, so there is always one).
               const runs = await github.paginate(github.rest.actions.listWorkflowRunsForRepo,
                 { owner, repo, event: 'pull_request_target', head_sha: headSha, per_page: 100 });
               const adopted = runs.filter((r) => r.path?.endsWith('pr-gate.yml') && r.pull_requests?.some((p) => p.number === number))
                 .map((r) => r.created_at).sort();
+              const carry = await readCarry(pr, number, { labels: pr.labels.map((l) => l.name), labelEvents, owner: context.repo.owner, headAdoptedAt: adopted[0], forcePushTimes, baseRefChangedTimes }, commits);
               // Agent-safe tier policy: .ops.yml from the DEFAULT branch, never the PR.
               let policy = null;
               try {
@@ -165,11 +169,79 @@ __GATE_JS__
                 headSha,
                 headAdoptedAt: adopted[0],
                 forcePushTimes,
+                baseRefChangedTimes,
                 approvedCopies: APPROVED_COPIES,
                 copyContents,
                 manifestContents,
+                carry,
               };
               return input;
+            }
+            // An approval survives an update from the base branch (portfolio-ops decision 0026, S2; issue #41).
+            // Reads the evidence gate.carriedApproval decides on, only when human-approved is on the PR, the
+            // owner gave it directly, and it is not already valid for the head. Never reads PR code: commit
+            // parents (from the commit list already read), workflow runs and compares, by SHA only, against the
+            // base branch tip read once. Each read is cached for this run (SHAs never change), so the re-check
+            // after a pass repeats none. Any failed read is null, and null keeps "approval predates this commit".
+            async function readCarry(pr, number, partial, commits) {
+              const headSha = pr.head.sha;
+              const ev = gate.approvalEvent(partial);
+              if (!ev || gate.humanApproved(partial)) return null;
+              const chain = gate.updateChain({ headSha, commits: commits.map((c) => ({ sha: c.sha, parents: (c.parents || []).map((p) => p.sha) })) });
+              if (!chain.length) return null;
+              const once = (key, fn) => {
+                if (!carryReads.has(key)) carryReads.set(key, fn().catch((e) => { core.info(`${key} not readable: ${e.status || e.message}`); return null; }));
+                return carryReads.get(key);
+              };
+              const isSha = (s) => typeof s === 'string' && /^[0-9a-f]{40,64}$/.test(s);
+              const baseRef = pr.base?.ref;
+              if (typeof baseRef !== 'string' || !baseRef) return null;
+              const baseTip = await once(`ref heads/${baseRef}`, async () => (await github.rest.git.getRef({ owner, repo, ref: `heads/${baseRef}` })).data?.object?.sha);
+              if (!isSha(baseTip)) return null;
+              const compare = (basehead) => once(`compare ${basehead}`, async () => (await github.rest.repos.compareCommitsWithBasehead({ owner, repo, basehead, per_page: 1 })).data);
+              // The same comparison as a raw diff: the only place file modes show (gate.diffHeaders).
+              const rawDiff = (basehead) => once(`diff ${basehead}`, async () => (await github.rest.repos.compareCommitsWithBasehead({ owner, repo, basehead, mediaType: { format: 'diff' } })).data);
+              // When this PR adopted an earlier head: its earliest pr-gate run for that SHA, as for the head itself.
+              // null: no run of this PR on it. A failed read is gate.UNREADABLE, which stops the search (never skipped).
+              const adoptedAt = (sha) => once(`runs ${number} ${sha}`, async () => {
+                try {
+                  const r = await github.paginate(github.rest.actions.listWorkflowRunsForRepo, { owner, repo, event: 'pull_request_target', head_sha: sha, per_page: 100 });
+                  if (!Array.isArray(r)) return gate.UNREADABLE;
+                  return r.filter((x) => x.path?.endsWith('pr-gate.yml') && x.pull_requests?.some((p) => p.number === number)).map((x) => x.created_at).sort()[0] ?? null;
+                } catch (e) { core.info(`runs of ${sha} not readable: ${e.status || e.message}`); return gate.UNREADABLE; }
+              });
+              // (a) Nearest first: the first earlier head this PR adopted before the approval.
+              const adoptions = new Map();
+              let pick = null;
+              for (let i = 0; i < chain.length && !pick; i++) {
+                const a = await adoptedAt(chain[i].first);
+                if (a === gate.UNREADABLE) return null;
+                adoptions.set(chain[i].first, a);
+                pick = gate.carryCandidate({ chain: chain.slice(0, i + 1), adoptions, approvedAt: ev.at });
+              }
+              if (!pick) return null;
+              // A force push or a base branch change since that head was adopted: no carry (gate.carriedApproval says the same).
+              if (![...partial.forcePushTimes, ...partial.baseRefChangedTimes].every((t) => Date.parse(t) < Date.parse(pick.adoptedAt))) return null;
+              // (b) Each merge's other parent is on the base branch: the base tip is ahead of it, or it.
+              const merges = [];
+              for (const m of chain.slice(0, pick.index + 1)) {
+                const d = isSha(m.other) ? await compare(`${m.other}...${baseTip}`) : null;
+                const otherOnBase = !!d && (d.status === 'ahead' || d.status === 'identical') && d.behind_by === 0;
+                merges.push({ ...m, otherOnBase });
+                if (!otherOnBase) return null;
+              }
+              // (c) The PR's own diff, against the base tip, file modes included, at every head from this one back
+              // to the earlier head: whichever the owner was looking at, it is this diff. Stops at the first
+              // unreadable or different one.
+              const diffs = [];
+              for (const sha of [...merges.map((m) => m.sha), pick.from]) {
+                const basehead = `${baseTip}...${sha}`;
+                const json = await compare(basehead);
+                const d = gate.patchDiff(json) ? gate.headDiff(json, await rawDiff(basehead)) : null;
+                diffs.push(d);
+                if (!d || JSON.stringify(d) !== JSON.stringify(diffs[0])) return null;
+              }
+              return { from: pick.from, adoptedAt: pick.adoptedAt, approvedAt: ev.at, merges, diffs, baseRef };
             }
             async function evaluate(number) {
               let input = await gather(number);
@@ -220,6 +292,7 @@ __GATE_JS__
                 ...input.files.filter((f) => gate.scriptsOnlyManifest(f, input.manifestContents.get(f.filename))).map((f) => `${f.filename}: only scripts changed (not a dependency change)`),
                 ...(input.issue?.spec ? [`spec named by the linked issue: ${input.issue.spec.path || 'none'}${input.issue.spec.path ? (input.issue.spec.approved ? ' (approved on the default branch)' : ' (not approved on the default branch)') : ''}`] : []),
                 `ruling for this commit: ${result.ruling || 'none'}${result.settled ? ' (answered findings settled)' : ''}`,
+                ...(result.carried ? [`human-approved carried over from ${result.carried.from}: the head since changed only by updates from ${result.carried.baseRef}, and the PR's own diff is the same`] : []),
               ]).write();
             }
             if (context.eventName === 'push') {

@@ -859,8 +859,9 @@ jobs:
               // both (a) when THIS PR adopted its head commit, i.e. the earliest pr-gate run
               // GitHub recorded for this PR and head SHA (run records can't be forged, and
               // unlike commit statuses they are tied to the PR), and (b) the latest force
-              // push. Any new push needs a new approval; re-adding the label after a force
-              // push restores it.
+              // push. Any new push needs a new approval (except an update from the base
+              // branch that leaves the PR's own diff unchanged: carriedApproval, below);
+              // re-adding the label after a force push restores it.
               function ownerLabelled(name, { labels, labelEvents, owner, headAdoptedAt, forcePushTimes = [] }) {
                 if (!labels.includes(name) || !headAdoptedAt) return false;
                 const threshold = [headAdoptedAt, ...forcePushTimes].sort().at(-1);
@@ -873,13 +874,154 @@ jobs:
               // It does not replace approval for risk:normal PRs.
               const reviewOverridden = (input) => ownerLabelled('review:override', input);
 
+              // An approval survives an update from the base branch (portfolio-ops decision 0026, Part 3, S2;
+              // issue #41). When the head changed after the approval only by merges of the base branch, and the
+              // pull request's own diff is byte-identical, the approval given at the earlier head A stands. The
+              // workflow (gate.template.yml) reads the evidence; these functions decide. Every rule fails closed:
+              // a failed read, a missing piece or any doubt keeps "approval predates this commit". Only
+              // human-approved is carried, never review:override.
+              const isSha = (s) => typeof s === 'string' && /^[0-9a-f]{40,64}$/.test(s);
+              const MAX_UPDATES = 10; // merges walked back from the head
+              const UNREADABLE = 'unreadable'; // an adoption read that failed (not the same as "no run")
+              const PR_COMMITS_LIMIT = 250; // pulls.listCommits returns at most 250 commits: a full list may be cut off
+              const COMPARE_FILES_LIMIT = 300; // a compare lists at most 300 files: a full list may be cut off
+
+              // The owner's approval: the last `labeled` human-approved event, by the owner directly (not via an
+              // app), with a readable time, while the label is on the PR. null otherwise.
+              function approvalEvent({ labels, labelEvents, owner }) {
+                if (!(labels || []).includes('human-approved')) return null;
+                const last = (labelEvents || []).filter((e) => e.event === 'labeled' && e.label === 'human-approved').at(-1);
+                return last && last.actor === owner && !last.viaApp && Number.isFinite(timeOf(last.at)) ? last : null;
+              }
+
+              // The updates from the head back, nearest first: [{ sha, first, other }]. Each is a commit of this PR
+              // with exactly two parents: the first a commit of this PR (the branch side), the other not one (it
+              // must come from the base; the workflow proves it is on the base branch). The walk follows first
+              // parents and stops at the first commit that is not such a merge, or after MAX_UPDATES. A head that
+              // is not a SHA, or a commit list that may be cut off, gives none. `commits`: [{ sha, parents: [sha] }].
+              function updateChain({ headSha, commits }) {
+                if (!isSha(headSha) || !Array.isArray(commits) || commits.length >= PR_COMMITS_LIMIT) return [];
+                const bySha = new Map(commits.map((c) => [c?.sha, c]));
+                const chain = [];
+                let cur = headSha;
+                while (chain.length < MAX_UPDATES) {
+                  const p = bySha.get(cur)?.parents;
+                  if (!Array.isArray(p) || p.length !== 2 || !p.every(isSha) || !bySha.has(p[0]) || bySha.has(p[1])) break;
+                  chain.push({ sha: cur, first: p[0], other: p[1] });
+                  cur = p[0];
+                }
+                return chain;
+              }
+
+              // The earlier head the approval was given at: the nearest first parent in the chain that this PR
+              // adopted (its earliest pr-gate run, as for headAdoptedAt) before the approval. `adoptions`: Map of
+              // SHA -> adoption time (null or absent: no run of this PR on it). A failed read (the workflow stores
+              // UNREADABLE) or any unreadable time stops the search: no candidate. A nearer head skipped here is
+              // still held to the same diff (carriedApproval checks every head from the head back to `from`).
+              // Returns { index, from, adoptedAt } (index: the last merge between it and the head) or null.
+              function carryCandidate({ chain, adoptions, approvedAt }) {
+                const at = timeOf(approvedAt);
+                if (!Number.isFinite(at)) return null;
+                for (let i = 0; i < (chain || []).length; i++) {
+                  const a = adoptions?.get(chain[i].first);
+                  if (a === undefined || a === null) continue;
+                  const t = timeOf(a);
+                  if (!Number.isFinite(t)) return null;
+                  if (t < at) return { index: i, from: chain[i].first, adoptedAt: a };
+                }
+                return null;
+              }
+
+              // A pull request's own diff from a compare (merge base ... commit), for an exact comparison: per
+              // file, sorted by name, [filename, previous filename, status, patch]. null when it may be incomplete:
+              // no file list, COMPARE_FILES_LIMIT files or more, a file with no patch (binary, too large, mode
+              // only) unless it is a rename with no change at all, or a patch whose +/- lines do not add up to the
+              // file's additions and deletions (a cut patch).
+              function patchDiff(data) {
+                const files = data?.files;
+                if (!Array.isArray(files) || files.length >= COMPARE_FILES_LIMIT) return null;
+                const out = [];
+                for (const f of files) {
+                  if (typeof f?.filename !== 'string' || typeof f.status !== 'string') return null;
+                  const pureRename = f.status === 'renamed' && f.changes === 0 && f.additions === 0 && f.deletions === 0 && !f.patch;
+                  if (!pureRename) {
+                    if (typeof f.patch !== 'string' || !f.patch) return null;
+                    const lines = f.patch.split('\n');
+                    if (lines.filter((l) => l.startsWith('+')).length !== f.additions || lines.filter((l) => l.startsWith('-')).length !== f.deletions) return null;
+                  }
+                  out.push([f.filename, f.previous_filename ?? null, f.status, pureRename ? '' : f.patch]);
+                }
+                return out.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+              }
+
+              // The file headers of a raw diff (compare with the `diff` media type): per file, its `diff --git`
+              // line and the lines before its first hunk (modes: old/new mode, new/deleted file mode, the mode on
+              // the index line; renames; similarity), with the blob SHAs taken off the index line (they change when
+              // the base changed the same file elsewhere). The compare's JSON patches carry no file mode, so this is
+              // what proves a mode change (+x) or a regular file swapped for a symlink (mode 120000). null when it
+              // may be incomplete or says less than it should: no text, a binary file, or a number of files other
+              // than `nFiles` (the JSON compare's count: a raw diff cut at a file boundary shows here).
+              function diffHeaders(raw, nFiles) {
+                if (typeof raw !== 'string' || !raw) return null;
+                const out = [];
+                let cur = null;
+                for (const line of raw.split('\n')) {
+                  if (line.startsWith('diff --git ')) { cur = { lines: [line], open: true }; out.push(cur); continue; }
+                  if (/^(Binary files |GIT binary patch)/.test(line)) return null;
+                  if (!cur || !cur.open) continue;
+                  if (line.startsWith('@@') || line.startsWith('--- ') || line.startsWith('+++ ')) { cur.open = false; continue; }
+                  cur.lines.push(line.replace(/^index [0-9a-f]+\.\.[0-9a-f]+/, 'index'));
+                }
+                return out.length === nFiles ? out.map((h) => h.lines.join('\n')) : null;
+              }
+              // One head's diff for the exact comparison: the JSON compare's patches and the raw diff's file
+              // headers, or null if either may be incomplete.
+              function headDiff(data, raw) {
+                const files = patchDiff(data);
+                const headers = files ? diffHeaders(raw, files.length) : null;
+                return files && headers ? { files, headers } : null;
+              }
+
+              // Does the approval given at an earlier head carry to this head? `input.carry`, read by the workflow:
+              // { from, adoptedAt, approvedAt, merges: [{ sha, first, other, otherOnBase }], diffs, baseRef }.
+              // `diffs`: headDiff at every head from the head back to `from` (merges[0].sha ... merges[n-1].sha,
+              // then from), each against the base branch tip. Only when the approval is not already valid for the
+              // head, and all of these hold:
+              // (a) the owner's direct approval is later than `from` was adopted, and no force push and no change
+              //     of the base branch (`baseRefChangedTimes`) came after that;
+              // (b) the merges run unbroken from the head back to `from`, and each one's other parent is on the
+              //     base branch (otherOnBase: the workflow's compare said so);
+              // (c) the PR's own diff, file modes included, is identical at every one of those heads, so whichever
+              //     of them the owner was looking at, he approved this diff.
+              // Returns { from, baseRef } or null.
+              function carriedApproval(input) {
+                const c = input.carry;
+                if (!c || humanApproved(input)) return null;
+                const ev = approvalEvent(input);
+                if (!ev || ev.at !== c.approvedAt || !isSha(c.from) || typeof c.baseRef !== 'string' || !c.baseRef) return null;
+                const adopted = timeOf(c.adoptedAt);
+                if (!Number.isFinite(adopted) || !(adopted < timeOf(ev.at))) return null;
+                const before = (times) => (times || []).every((t) => Number.isFinite(timeOf(t)) && timeOf(t) < adopted);
+                if (!before(input.forcePushTimes) || !before(input.baseRefChangedTimes)) return null;
+                const m = c.merges;
+                if (!Array.isArray(m) || !m.length || m.length > MAX_UPDATES || m[0]?.sha !== input.headSha || m.at(-1)?.first !== c.from) return null;
+                for (let i = 0; i < m.length; i++) {
+                  if (![m[i].sha, m[i].first, m[i].other].every(isSha) || m[i].otherOnBase !== true) return null;
+                  if (i + 1 < m.length && m[i].first !== m[i + 1].sha) return null;
+                }
+                const d = c.diffs;
+                if (!Array.isArray(d) || d.length !== m.length + 1 || !d.every((x) => x && JSON.stringify(x) === JSON.stringify(d[0]))) return null;
+                return { from: c.from, baseRef: c.baseRef };
+              }
+              // The status reason for a carried approval.
+              const carriedNote = (carried) => `approved at ${carried.from.slice(0, 7)}, since then only updates from ${carried.baseRef}`;
+
               // GitHub caps a status description at 140 characters. The fixed text is never
               // cut: the reason is shortened to fit, ending with an ellipsis. A long path is
               // shortened from the left so the file name survives.
               const DESCRIPTION_MAX = 140;
-              function withReason(fixed, why) {
-                if (!why) return fixed;
-                const room = DESCRIPTION_MAX - fixed.length - ' \u2014 '.length;
+              function fitReason(why, room) {
+                if (!why) return '';
                 let reason = String(why).replace(/\s+/g, ' ');
                 if (reason.length > room) {
                   const m = /^(.*?)(\S*\/\S*)$/.exec(reason);
@@ -888,7 +1030,21 @@ jobs:
                     reason = m[1] + '\u2026' + m[2].slice(-keep);
                   } else reason = room > 1 ? reason.slice(0, room - 1) + '\u2026' : '';
                 }
-                return reason ? `${fixed} \u2014 ${reason}` : fixed;
+                return reason;
+              }
+              // `note` (a carried approval, S2) follows the reason after "; ", and is never cut while it fits
+              // with the fixed text: the reason is shortened first. The reason stays first, so a reader that
+              // groups by the reason's start (portfolio-ops lib/approvals-week.js) still finds it.
+              function withReason(fixed, why, note = null) {
+                const sep = ' \u2014 ';
+                if (note && fixed.length + sep.length + note.length <= DESCRIPTION_MAX) {
+                  const tail = `; ${note}`;
+                  const reason = fitReason(why, DESCRIPTION_MAX - fixed.length - sep.length - tail.length);
+                  return reason ? `${fixed}${sep}${reason}${tail}` : `${fixed}${sep}${note}`;
+                }
+                if (note) return withReason(fixed, note);
+                const reason = fitReason(why, DESCRIPTION_MAX - fixed.length - sep.length);
+                return reason ? `${fixed}${sep}${reason}` : fixed;
               }
 
               function decide(input) {
@@ -906,7 +1062,10 @@ jobs:
                 const answered = review === 'answered';
                 const waitsForOwner = risk === 'normal' || risk === 'checked';
                 const settled = answered && covers && waitsForOwner;
-                const approved = humanApproved(input);
+                // An approval of this head, or one carried from an earlier head over updates from the base (S2).
+                const carried = humanApproved(input) ? null : carriedApproval(input);
+                const approved = humanApproved(input) || !!carried;
+                const carriedWhy = carried ? carriedNote(carried) : null;
                 const second = secondReview(input);
                 const check = risk === 'checked' ? checkVerdict(input) : null;
                 // The rules that put the PR in risk:checked, for the status description.
@@ -923,7 +1082,8 @@ jobs:
                 else if (review === 'missing') { state = 'pending'; description = 'Waiting for a completed review of this commit'; }
                 else if (second === 'blocking' && !overridden2) { state = 'failure'; description = 'Claude review of this Codex PR found P0/P1 issues'; }
                 // The owner's own approval of this commit stands in for a missing Claude review.
-                else if (second === 'missing' && !approved) { state = 'pending'; description = 'Codex PR: waiting for the Claude review of this commit'; }
+                // Only a direct approval of this commit, never a carried one (S2 does not extend this).
+                else if (second === 'missing' && !humanApproved(input)) { state = 'pending'; description = 'Codex PR: waiting for the Claude review of this commit'; }
                 else if (risk === 'low') { state = 'success'; description = overridden ? 'risk:low; review findings overridden by owner' : 'risk:low and reviewed'; }
                 else if (risk === 'agent') { state = 'success'; description = overridden ? 'risk:agent; review findings overridden by owner' : 'risk:agent (agent-safe) and reviewed'; }
                 else if (risk === 'checked') {
@@ -931,30 +1091,32 @@ jobs:
                   // review must be clean (clear, overridden by the owner, or answered findings
                   // settled by a ruling) and the check of this commit must have passed.
                   const C = 'risk:checked: ';
-                  if (approved) { state = 'success'; description = C + (overridden ? 'human-approved; review findings overridden by owner' : 'human-approved and reviewed'); }
+                  let note = null;
+                  if (approved) { state = 'success'; description = C + (overridden ? 'human-approved; review findings overridden by owner' : 'human-approved and reviewed'); note = carriedWhy; }
                   else if (answered && !settled) { state = 'pending'; description = C + 'waiting for human-approved — reviewer findings answered, not resolved'; }
                   else if (check === 'pass') { state = 'success'; description = C + (overridden ? 'check passed; review findings overridden by owner' : settled ? 'check passed; no reviewer finding stands' : 'check passed and reviewed'); }
                   else if (check === 'fail') { state = 'pending'; description = C + 'check found gaps'; }
                   else if (check === 'unclear') { state = 'pending'; description = C + 'check unclear; waiting for human-approved'; }
                   else { state = 'pending'; description = C + 'waiting for the check of this commit'; }
-                  description = withReason(description, checkedWhy);
+                  description = withReason(description, checkedWhy, note);
                 }
                 // Only risk:normal reaches here with `answered`; a settled ruling means the
                 // PR waits for human-approved on its tier alone.
-                else if (approved) { state = 'success'; description = overridden ? 'human-approved; review findings overridden by owner' : answered && !settled ? 'human-approved; reviewer findings answered, not resolved' : 'human-approved and reviewed'; }
+                else if (approved) { state = 'success'; description = withReason(overridden ? 'human-approved; review findings overridden by owner' : answered && !settled ? 'human-approved; reviewer findings answered, not resolved' : 'human-approved and reviewed', carried ? agentWhy : null, carriedWhy); }
                 else if (input.labels.includes('human-approved')) { state = 'pending'; description = withReason('risk:normal: approval predates this commit; remove and re-add human-approved', agentWhy); }
                 else if (answered && !settled) { state = 'pending'; description = withReason('risk:normal: waiting for human-approved — reviewer findings answered, not resolved', agentWhy); }
                 else { state = 'pending'; description = withReason('risk:normal: waiting for human-approved', agentWhy); }
-                return { risk, reasons, agentWhy, review, secondReview: second, overridden, approved, check, ruling: ruling?.result ?? null, settled, state, description };
+                return { risk, reasons, agentWhy, review, secondReview: second, overridden, approved, carried, check, ruling: ruling?.result ?? null, settled, state, description };
               }
 
-              module.exports = { scriptsOnlyManifest, manifestReadPlan, specPathOf, specApproved, pivotalByCheck, touchesPivotal, checkVerdict, rulingVerdict, rulingCovers, markerLine, VERDICT_MARKERS, CHECKABLE_REASONS, approvedListError, approvedCopyPlan, approvedCopy, decodeContent, copyHash, ACTIONS_BOT, codexFindingsAnswered, secondReview, pathsOf, countTestLines, countPrTestLines, REMOVED_TEST_LINE, parseOpsPolicy, globToRegExp, linkedIssue, agentSafe, classify, classifyFile, isPatchBump, verdictFor, reviewState, humanApproved, reviewOverridden, decide };
+              module.exports = { scriptsOnlyManifest, manifestReadPlan, specPathOf, specApproved, pivotalByCheck, touchesPivotal, checkVerdict, rulingVerdict, rulingCovers, markerLine, VERDICT_MARKERS, CHECKABLE_REASONS, approvedListError, approvedCopyPlan, approvedCopy, decodeContent, copyHash, ACTIONS_BOT, codexFindingsAnswered, secondReview, pathsOf, countTestLines, countPrTestLines, REMOVED_TEST_LINE, parseOpsPolicy, globToRegExp, linkedIssue, agentSafe, classify, classifyFile, isPatchBump, verdictFor, reviewState, humanApproved, reviewOverridden, approvalEvent, updateChain, carryCandidate, patchDiff, diffHeaders, headDiff, carriedApproval, UNREADABLE, carriedNote, decide };
 
               return module.exports; })();
             // Approved copies (issue #19): embedded from gate/approved-copies.json at build time.
             const APPROVED_COPIES = {"files":[{"path":".github/workflows/pr-gate.yml","sha256":["9ba60c485cc46a48d3a61f9133958a0156555301f2b837cd8ae55d1dbceb8afe"]}],"blocks":[{"path":"AGENTS.md","start":"<!-- portfolio-ops:common:start -->","end":"<!-- portfolio-ops:common:end -->","sha256":["840897ca65c88d7fcb06ce1ec24de0ba7b7748b981a6e676f6d9f672f5845eeb"]}]};
             const copyReads = new Map(); // `${sha}:${path}` -> decoded text or null, for this run
             const mergeBases = new Map(); // `${base sha}...${head sha}` -> merge-base SHA or null, for this run (#34)
+            const carryReads = new Map(); // S2 (#41): base tips, adoptions and compares, by branch or SHA, for this run
             const { owner, repo } = context.repo;
             // Reads every input the gate decides on, fresh from GitHub.
             async function gather(number) {
@@ -979,12 +1141,15 @@ jobs:
               const labelEvents = timeline.filter((e) => e.event === 'labeled' || e.event === 'unlabeled')
                 .map((e) => ({ event: e.event, label: e.label?.name, actor: e.actor?.login, viaApp: !!e.performed_via_github_app, at: e.created_at }));
               const forcePushTimes = timeline.filter((e) => e.event === 'head_ref_force_pushed').map((e) => e.created_at);
+              // Changes of the PR's base branch (S2, #41): a carried approval never spans one.
+              const baseRefChangedTimes = timeline.filter((e) => e.event === 'base_ref_changed').map((e) => e.created_at);
               // When this PR adopted its head: the earliest pr-gate run GitHub recorded
               // for this PR and SHA (this run included, so there is always one).
               const runs = await github.paginate(github.rest.actions.listWorkflowRunsForRepo,
                 { owner, repo, event: 'pull_request_target', head_sha: headSha, per_page: 100 });
               const adopted = runs.filter((r) => r.path?.endsWith('pr-gate.yml') && r.pull_requests?.some((p) => p.number === number))
                 .map((r) => r.created_at).sort();
+              const carry = await readCarry(pr, number, { labels: pr.labels.map((l) => l.name), labelEvents, owner: context.repo.owner, headAdoptedAt: adopted[0], forcePushTimes, baseRefChangedTimes }, commits);
               // Agent-safe tier policy: .ops.yml from the DEFAULT branch, never the PR.
               let policy = null;
               try {
@@ -1086,11 +1251,79 @@ jobs:
                 headSha,
                 headAdoptedAt: adopted[0],
                 forcePushTimes,
+                baseRefChangedTimes,
                 approvedCopies: APPROVED_COPIES,
                 copyContents,
                 manifestContents,
+                carry,
               };
               return input;
+            }
+            // An approval survives an update from the base branch (portfolio-ops decision 0026, S2; issue #41).
+            // Reads the evidence gate.carriedApproval decides on, only when human-approved is on the PR, the
+            // owner gave it directly, and it is not already valid for the head. Never reads PR code: commit
+            // parents (from the commit list already read), workflow runs and compares, by SHA only, against the
+            // base branch tip read once. Each read is cached for this run (SHAs never change), so the re-check
+            // after a pass repeats none. Any failed read is null, and null keeps "approval predates this commit".
+            async function readCarry(pr, number, partial, commits) {
+              const headSha = pr.head.sha;
+              const ev = gate.approvalEvent(partial);
+              if (!ev || gate.humanApproved(partial)) return null;
+              const chain = gate.updateChain({ headSha, commits: commits.map((c) => ({ sha: c.sha, parents: (c.parents || []).map((p) => p.sha) })) });
+              if (!chain.length) return null;
+              const once = (key, fn) => {
+                if (!carryReads.has(key)) carryReads.set(key, fn().catch((e) => { core.info(`${key} not readable: ${e.status || e.message}`); return null; }));
+                return carryReads.get(key);
+              };
+              const isSha = (s) => typeof s === 'string' && /^[0-9a-f]{40,64}$/.test(s);
+              const baseRef = pr.base?.ref;
+              if (typeof baseRef !== 'string' || !baseRef) return null;
+              const baseTip = await once(`ref heads/${baseRef}`, async () => (await github.rest.git.getRef({ owner, repo, ref: `heads/${baseRef}` })).data?.object?.sha);
+              if (!isSha(baseTip)) return null;
+              const compare = (basehead) => once(`compare ${basehead}`, async () => (await github.rest.repos.compareCommitsWithBasehead({ owner, repo, basehead, per_page: 1 })).data);
+              // The same comparison as a raw diff: the only place file modes show (gate.diffHeaders).
+              const rawDiff = (basehead) => once(`diff ${basehead}`, async () => (await github.rest.repos.compareCommitsWithBasehead({ owner, repo, basehead, mediaType: { format: 'diff' } })).data);
+              // When this PR adopted an earlier head: its earliest pr-gate run for that SHA, as for the head itself.
+              // null: no run of this PR on it. A failed read is gate.UNREADABLE, which stops the search (never skipped).
+              const adoptedAt = (sha) => once(`runs ${number} ${sha}`, async () => {
+                try {
+                  const r = await github.paginate(github.rest.actions.listWorkflowRunsForRepo, { owner, repo, event: 'pull_request_target', head_sha: sha, per_page: 100 });
+                  if (!Array.isArray(r)) return gate.UNREADABLE;
+                  return r.filter((x) => x.path?.endsWith('pr-gate.yml') && x.pull_requests?.some((p) => p.number === number)).map((x) => x.created_at).sort()[0] ?? null;
+                } catch (e) { core.info(`runs of ${sha} not readable: ${e.status || e.message}`); return gate.UNREADABLE; }
+              });
+              // (a) Nearest first: the first earlier head this PR adopted before the approval.
+              const adoptions = new Map();
+              let pick = null;
+              for (let i = 0; i < chain.length && !pick; i++) {
+                const a = await adoptedAt(chain[i].first);
+                if (a === gate.UNREADABLE) return null;
+                adoptions.set(chain[i].first, a);
+                pick = gate.carryCandidate({ chain: chain.slice(0, i + 1), adoptions, approvedAt: ev.at });
+              }
+              if (!pick) return null;
+              // A force push or a base branch change since that head was adopted: no carry (gate.carriedApproval says the same).
+              if (![...partial.forcePushTimes, ...partial.baseRefChangedTimes].every((t) => Date.parse(t) < Date.parse(pick.adoptedAt))) return null;
+              // (b) Each merge's other parent is on the base branch: the base tip is ahead of it, or it.
+              const merges = [];
+              for (const m of chain.slice(0, pick.index + 1)) {
+                const d = isSha(m.other) ? await compare(`${m.other}...${baseTip}`) : null;
+                const otherOnBase = !!d && (d.status === 'ahead' || d.status === 'identical') && d.behind_by === 0;
+                merges.push({ ...m, otherOnBase });
+                if (!otherOnBase) return null;
+              }
+              // (c) The PR's own diff, against the base tip, file modes included, at every head from this one back
+              // to the earlier head: whichever the owner was looking at, it is this diff. Stops at the first
+              // unreadable or different one.
+              const diffs = [];
+              for (const sha of [...merges.map((m) => m.sha), pick.from]) {
+                const basehead = `${baseTip}...${sha}`;
+                const json = await compare(basehead);
+                const d = gate.patchDiff(json) ? gate.headDiff(json, await rawDiff(basehead)) : null;
+                diffs.push(d);
+                if (!d || JSON.stringify(d) !== JSON.stringify(diffs[0])) return null;
+              }
+              return { from: pick.from, adoptedAt: pick.adoptedAt, approvedAt: ev.at, merges, diffs, baseRef };
             }
             async function evaluate(number) {
               let input = await gather(number);
@@ -1141,6 +1374,7 @@ jobs:
                 ...input.files.filter((f) => gate.scriptsOnlyManifest(f, input.manifestContents.get(f.filename))).map((f) => `${f.filename}: only scripts changed (not a dependency change)`),
                 ...(input.issue?.spec ? [`spec named by the linked issue: ${input.issue.spec.path || 'none'}${input.issue.spec.path ? (input.issue.spec.approved ? ' (approved on the default branch)' : ' (not approved on the default branch)') : ''}`] : []),
                 `ruling for this commit: ${result.ruling || 'none'}${result.settled ? ' (answered findings settled)' : ''}`,
+                ...(result.carried ? [`human-approved carried over from ${result.carried.from}: the head since changed only by updates from ${result.carried.baseRef}, and the PR's own diff is the same`] : []),
               ]).write();
             }
             if (context.eventName === 'push') {
