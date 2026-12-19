@@ -852,6 +852,7 @@ const reviewOverridden = (input) => ownerLabelled('review:override', input);
 // human-approved is carried, never review:override.
 const isSha = (s) => typeof s === 'string' && /^[0-9a-f]{40,64}$/.test(s);
 const MAX_UPDATES = 10; // merges walked back from the head
+const UNREADABLE = 'unreadable'; // an adoption read that failed (not the same as "no run")
 const PR_COMMITS_LIMIT = 250; // pulls.listCommits returns at most 250 commits: a full list may be cut off
 const COMPARE_FILES_LIMIT = 300; // a compare lists at most 300 files: a full list may be cut off
 
@@ -884,7 +885,9 @@ function updateChain({ headSha, commits }) {
 
 // The earlier head the approval was given at: the nearest first parent in the chain that this PR
 // adopted (its earliest pr-gate run, as for headAdoptedAt) before the approval. `adoptions`: Map of
-// SHA -> adoption time (absent: never this PR's head). An unreadable time stops the search.
+// SHA -> adoption time (null or absent: no run of this PR on it). A failed read (the workflow stores
+// UNREADABLE) or any unreadable time stops the search: no candidate. A nearer head skipped here is
+// still held to the same diff (carriedApproval checks every head from the head back to `from`).
 // Returns { index, from, adoptedAt } (index: the last merge between it and the head) or null.
 function carryCandidate({ chain, adoptions, approvedAt }) {
   const at = timeOf(approvedAt);
@@ -921,14 +924,45 @@ function patchDiff(data) {
   return out.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
 }
 
+// The file headers of a raw diff (compare with the `diff` media type): per file, its `diff --git`
+// line and the lines before its first hunk (modes: old/new mode, new/deleted file mode, the mode on
+// the index line; renames; similarity), with the blob SHAs taken off the index line (they change when
+// the base changed the same file elsewhere). The compare's JSON patches carry no file mode, so this is
+// what proves a mode change (+x) or a regular file swapped for a symlink (mode 120000). null when it
+// may be incomplete or says less than it should: no text, a binary file, or a number of files other
+// than `nFiles` (the JSON compare's count: a raw diff cut at a file boundary shows here).
+function diffHeaders(raw, nFiles) {
+  if (typeof raw !== 'string' || !raw) return null;
+  const out = [];
+  let cur = null;
+  for (const line of raw.split('\n')) {
+    if (line.startsWith('diff --git ')) { cur = { lines: [line], open: true }; out.push(cur); continue; }
+    if (/^(Binary files |GIT binary patch)/.test(line)) return null;
+    if (!cur || !cur.open) continue;
+    if (line.startsWith('@@') || line.startsWith('--- ') || line.startsWith('+++ ')) { cur.open = false; continue; }
+    cur.lines.push(line.replace(/^index [0-9a-f]+\.\.[0-9a-f]+/, 'index'));
+  }
+  return out.length === nFiles ? out.map((h) => h.lines.join('\n')) : null;
+}
+// One head's diff for the exact comparison: the JSON compare's patches and the raw diff's file
+// headers, or null if either may be incomplete.
+function headDiff(data, raw) {
+  const files = patchDiff(data);
+  const headers = files ? diffHeaders(raw, files.length) : null;
+  return files && headers ? { files, headers } : null;
+}
+
 // Does the approval given at an earlier head carry to this head? `input.carry`, read by the workflow:
-// { from, adoptedAt, approvedAt, merges: [{ sha, first, other, otherOnBase }], before, after, baseRef }
-// (before and after: patchDiff at `from` and at the head, both against the base branch tip). Only when
-// the approval is not already valid for the head, and all of these hold:
-// (a) the owner's direct approval is later than `from` was adopted, and no force push came after that;
+// { from, adoptedAt, approvedAt, merges: [{ sha, first, other, otherOnBase }], diffs, baseRef }.
+// `diffs`: headDiff at every head from the head back to `from` (merges[0].sha ... merges[n-1].sha,
+// then from), each against the base branch tip. Only when the approval is not already valid for the
+// head, and all of these hold:
+// (a) the owner's direct approval is later than `from` was adopted, and no force push and no change
+//     of the base branch (`baseRefChangedTimes`) came after that;
 // (b) the merges run unbroken from the head back to `from`, and each one's other parent is on the
 //     base branch (otherOnBase: the workflow's compare said so);
-// (c) the PR's own diff is identical at `from` and at the head.
+// (c) the PR's own diff, file modes included, is identical at every one of those heads, so whichever
+//     of them the owner was looking at, he approved this diff.
 // Returns { from, baseRef } or null.
 function carriedApproval(input) {
   const c = input.carry;
@@ -937,14 +971,16 @@ function carriedApproval(input) {
   if (!ev || ev.at !== c.approvedAt || !isSha(c.from) || typeof c.baseRef !== 'string' || !c.baseRef) return null;
   const adopted = timeOf(c.adoptedAt);
   if (!Number.isFinite(adopted) || !(adopted < timeOf(ev.at))) return null;
-  if (!(input.forcePushTimes || []).every((t) => Number.isFinite(timeOf(t)) && timeOf(t) < adopted)) return null;
+  const before = (times) => (times || []).every((t) => Number.isFinite(timeOf(t)) && timeOf(t) < adopted);
+  if (!before(input.forcePushTimes) || !before(input.baseRefChangedTimes)) return null;
   const m = c.merges;
   if (!Array.isArray(m) || !m.length || m.length > MAX_UPDATES || m[0]?.sha !== input.headSha || m.at(-1)?.first !== c.from) return null;
   for (let i = 0; i < m.length; i++) {
     if (![m[i].sha, m[i].first, m[i].other].every(isSha) || m[i].otherOnBase !== true) return null;
     if (i + 1 < m.length && m[i].first !== m[i + 1].sha) return null;
   }
-  if (!c.before || !c.after || JSON.stringify(c.before) !== JSON.stringify(c.after)) return null;
+  const d = c.diffs;
+  if (!Array.isArray(d) || d.length !== m.length + 1 || !d.every((x) => x && JSON.stringify(x) === JSON.stringify(d[0]))) return null;
   return { from: c.from, baseRef: c.baseRef };
 }
 // The status reason for a carried approval.
@@ -1016,7 +1052,8 @@ function decide(input) {
   else if (review === 'missing') { state = 'pending'; description = 'Waiting for a completed review of this commit'; }
   else if (second === 'blocking' && !overridden2) { state = 'failure'; description = 'Claude review of this Codex PR found P0/P1 issues'; }
   // The owner's own approval of this commit stands in for a missing Claude review.
-  else if (second === 'missing' && !approved) { state = 'pending'; description = 'Codex PR: waiting for the Claude review of this commit'; }
+  // Only a direct approval of this commit, never a carried one (S2 does not extend this).
+  else if (second === 'missing' && !humanApproved(input)) { state = 'pending'; description = 'Codex PR: waiting for the Claude review of this commit'; }
   else if (risk === 'low') { state = 'success'; description = overridden ? 'risk:low; review findings overridden by owner' : 'risk:low and reviewed'; }
   else if (risk === 'agent') { state = 'success'; description = overridden ? 'risk:agent; review findings overridden by owner' : 'risk:agent (agent-safe) and reviewed'; }
   else if (risk === 'checked') {
@@ -1042,4 +1079,4 @@ function decide(input) {
   return { risk, reasons, agentWhy, review, secondReview: second, overridden, approved, carried, check, ruling: ruling?.result ?? null, settled, state, description };
 }
 
-module.exports = { scriptsOnlyManifest, manifestReadPlan, specPathOf, specApproved, pivotalByCheck, touchesPivotal, checkVerdict, rulingVerdict, rulingCovers, markerLine, VERDICT_MARKERS, CHECKABLE_REASONS, approvedListError, approvedCopyPlan, approvedCopy, decodeContent, copyHash, ACTIONS_BOT, codexFindingsAnswered, secondReview, pathsOf, countTestLines, countPrTestLines, REMOVED_TEST_LINE, parseOpsPolicy, globToRegExp, linkedIssue, agentSafe, classify, classifyFile, isPatchBump, verdictFor, reviewState, humanApproved, reviewOverridden, approvalEvent, updateChain, carryCandidate, patchDiff, carriedApproval, carriedNote, decide };
+module.exports = { scriptsOnlyManifest, manifestReadPlan, specPathOf, specApproved, pivotalByCheck, touchesPivotal, checkVerdict, rulingVerdict, rulingCovers, markerLine, VERDICT_MARKERS, CHECKABLE_REASONS, approvedListError, approvedCopyPlan, approvedCopy, decodeContent, copyHash, ACTIONS_BOT, codexFindingsAnswered, secondReview, pathsOf, countTestLines, countPrTestLines, REMOVED_TEST_LINE, parseOpsPolicy, globToRegExp, linkedIssue, agentSafe, classify, classifyFile, isPatchBump, verdictFor, reviewState, humanApproved, reviewOverridden, approvalEvent, updateChain, carryCandidate, patchDiff, diffHeaders, headDiff, carriedApproval, UNREADABLE, carriedNote, decide };

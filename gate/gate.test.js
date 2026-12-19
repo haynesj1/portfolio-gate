@@ -1881,11 +1881,14 @@ const SM2 = 'd'.repeat(40); // the merge of SB2 into SM
 const S0 = '0'.repeat(40); // SA's parent, on the base
 const cm = (sha, ...parents) => ({ sha, parents });
 const dfile = (filename = 'src/app.ts', patch = '@@ -1,1 +1,1 @@\n-a\n+b', extra = {}) => ({ filename, status: 'modified', patch, additions: 1, deletions: 1, changes: 2, ...extra });
-const diffOk = g.patchDiff({ files: [dfile()] });
+// A raw diff (compare, `diff` media type): [name, mode line(s)] per file, with one hunk each.
+const rawOf = (...files) => files.map(([name, head = 'index 1111111..2222222 100644']) => `diff --git a/${name} b/${name}\n${head}\n--- a/${name}\n+++ b/${name}\n@@ -1,1 +1,1 @@\n-a\n+b`).join('\n') + '\n';
+const hd = (files = [dfile()], raw = rawOf(...files.map((x) => [x.filename]))) => g.headDiff({ files }, raw);
+const diffOk = hd();
 const carryIn = (over = {}) => ({
   ...base, headSha: SM, feedback: [codex(SM)], labels: ['human-approved'], headAdoptedAt: '2026-11-06T11:00:00Z',
   labelEvents: [label('2026-11-06T10:00:00Z')],
-  carry: { from: SA, adoptedAt: '2026-11-06T09:00:00Z', approvedAt: '2026-11-06T10:00:00Z', merges: [{ sha: SM, first: SA, other: SB, otherOnBase: true }], before: diffOk, after: diffOk, baseRef: 'main', ...over },
+  carry: { from: SA, adoptedAt: '2026-11-06T09:00:00Z', approvedAt: '2026-11-06T10:00:00Z', merges: [{ sha: SM, first: SA, other: SB, otherOnBase: true }], diffs: [diffOk, diffOk], baseRef: 'main', ...over },
 });
 const CARRIED = 'human-approved and reviewed — agent-safe tier not enabled for this repo; approved at aaaaaaa, since then only updates from main';
 
@@ -1957,7 +1960,7 @@ test('S2 carriedApproval: an update from the base with the same diff keeps the a
   const huge = g.decide({ ...carryIn(), carry: { ...carryIn().carry, baseRef: 'b'.repeat(150) } }).description;
   assert.ok(huge.length <= 140 && huge.startsWith('human-approved and reviewed — approved at aaaaaaa, since then only updates from bbb'), huge);
   // Two updates in a row, from a base branch that is not main: the branch is named.
-  const chain2 = { ...carryIn(), headSha: SM2, feedback: [codex(SM2)], carry: { ...carryIn().carry, merges: [{ sha: SM2, first: SM, other: SB2, otherOnBase: true }, { sha: SM, first: SA, other: SB, otherOnBase: true }], baseRef: 'release/1' } };
+  const chain2 = { ...carryIn(), headSha: SM2, feedback: [codex(SM2)], carry: { ...carryIn().carry, merges: [{ sha: SM2, first: SM, other: SB2, otherOnBase: true }, { sha: SM, first: SA, other: SB, otherOnBase: true }], diffs: [diffOk, diffOk, diffOk], baseRef: 'release/1' } };
   assert.equal(g.decide(chain2).description, 'human-approved and reviewed — agent-safe tier not enabled for this repo; approved at aaaaaaa, since then only updates from release/1');
 });
 
@@ -1965,10 +1968,15 @@ test('S2 carriedApproval: every fail-closed case keeps "approval predates this c
   const ci = carryIn().carry;
   const cases = [
     ['no evidence read', { carry: null }],
-    ['the diff changed (a real change, or a merge with hand edits)', { carry: { ...ci, after: g.patchDiff({ files: [dfile('src/app.ts', '@@ -1,1 +1,1 @@\n-a\n+c')] }) } }],
-    ['a file added by the merge (an evil merge)', { carry: { ...ci, after: g.patchDiff({ files: [dfile(), dfile('src/extra.ts')] }) } }],
-    ['the earlier diff unreadable', { carry: { ...ci, before: null } }],
-    ['the head diff unreadable', { carry: { ...ci, after: null } }],
+    ['the diff changed (a real change, or a merge with hand edits)', { carry: { ...ci, diffs: [hd([dfile('src/app.ts', '@@ -1,1 +1,1 @@\n-a\n+c')]), diffOk] } }],
+    ['a file added by the merge (an evil merge)', { carry: { ...ci, diffs: [hd([dfile(), dfile('src/extra.ts')]), diffOk] } }],
+    ['a file made executable by the merge', { carry: { ...ci, diffs: [hd([dfile()], rawOf(['src/app.ts', 'old mode 100644\nnew mode 100755\nindex 1111111..2222222'])), diffOk] } }],
+    ['a file swapped for a symlink', { carry: { ...ci, diffs: [hd([dfile()], rawOf(['src/app.ts', 'index 1111111..2222222 120000'])), diffOk] } }],
+    ['the earlier diff unreadable', { carry: { ...ci, diffs: [diffOk, null] } }],
+    ['the head diff unreadable', { carry: { ...ci, diffs: [null, diffOk] } }],
+    ['a diff missing for a head', { carry: { ...ci, diffs: [diffOk] } }],
+    ['a base branch change after the earlier head was adopted', { baseRefChangedTimes: ['2026-11-06T09:30:00Z'] }],
+    ['a base branch change after the approval', { baseRefChangedTimes: ['2026-11-06T10:30:00Z'] }],
     ['the other parent not on the base', { carry: { ...ci, merges: [{ ...ci.merges[0], otherOnBase: false }] } }],
     ['the base check unread', { carry: { ...ci, merges: [{ ...ci.merges[0], otherOnBase: undefined }] } }],
     ['no merges', { carry: { ...ci, merges: [] } }],
@@ -1998,7 +2006,7 @@ test('S2 carriedApproval: every fail-closed case keeps "approval predates this c
 
 test('S2: a direct approval of the head needs no carry; review:override is never carried; risk:checked names both reasons', () => {
   // Approved at this head: the plain text, whatever the carry evidence says.
-  assert.match(g.decide(carryIn({ before: null })).description, /^risk:normal: approval predates this commit/);
+  assert.match(g.decide(carryIn({ diffs: [null, diffOk] })).description, /^risk:normal: approval predates this commit/);
   assert.equal(g.decide({ ...carryIn(), headAdoptedAt: '2026-11-06T09:30:00Z' }).description, 'human-approved and reviewed');
   assert.equal(g.decide({ ...carryIn(), headAdoptedAt: '2026-11-06T09:30:00Z' }).carried, null);
   // review:override given at the earlier head does not overrule findings on the new head.
@@ -2008,4 +2016,41 @@ test('S2: a direct approval of the head needs no carry; review:override is never
   // risk:checked: the carry note, then the tier's reason.
   const checked = { ...sensitivePr, ...carryIn(), files: sensitivePr.files };
   assert.equal(g.decide(checked).description, `risk:checked: human-approved and reviewed — ${SENS}; approved at aaaaaaa, since then only updates from main`);
+});
+
+test('S2 diffHeaders: file modes and types from the raw diff, blob SHAs ignored, null when it may be incomplete', () => {
+  // The same file, the blob SHAs changed by the base: the same headers.
+  assert.deepEqual(g.diffHeaders(rawOf(['a.ts', 'index 1111111..2222222 100644']), 1), g.diffHeaders(rawOf(['a.ts', 'index 3333333..4444444 100644']), 1));
+  // Executable bit, symlink, new file mode: different headers.
+  const plain = g.diffHeaders(rawOf(['a.ts']), 1);
+  for (const head of ['index 1111111..2222222 100755', 'index 1111111..2222222 120000', 'old mode 100644\nnew mode 100755\nindex 1111111..2222222', 'new file mode 100644\nindex 0000000..2222222']) {
+    assert.notDeepEqual(g.diffHeaders(rawOf(['a.ts', head]), 1), plain, head);
+  }
+  // A swap to a symlink that git shows as a delete and an add: two sections for one JSON file, so null.
+  assert.equal(g.diffHeaders(rawOf(['a.ts', 'deleted file mode 100644\nindex 1111111..0000000'], ['a.ts', 'new file mode 120000\nindex 0000000..2222222']), 1), null);
+  assert.equal(g.diffHeaders('', 0), null);
+  assert.equal(g.diffHeaders(null, 0), null);
+  assert.equal(g.diffHeaders(rawOf(['a.ts'], ['b.ts']), 1), null, 'cut or extra file');
+  assert.equal(g.diffHeaders(rawOf(['a.ts']), 2), null, 'a file missing');
+  assert.equal(g.diffHeaders('diff --git a/i.png b/i.png\nindex 1..2 100644\nBinary files a/i.png and b/i.png differ\n', 1), null, 'binary');
+  // headDiff needs both halves.
+  assert.equal(g.headDiff({ files: [dfile()] }, null), null);
+  assert.equal(g.headDiff({}, rawOf(['src/app.ts'])), null);
+});
+
+test('S2: a carried approval does not stand in for a missing Claude review of a Codex PR', () => {
+  const codexPr = { ...carryIn(), headRef: 'codex/7' };
+  const r = g.decide(codexPr);
+  assert.equal(r.approved, true);
+  assert.equal(r.state, 'pending');
+  assert.equal(r.description, 'Codex PR: waiting for the Claude review of this commit');
+  // A direct approval of this commit still does, as before.
+  assert.equal(g.decide({ ...codexPr, headAdoptedAt: '2026-11-06T09:30:00Z' }).state, 'success');
+  // With the Claude review of the head, the carried approval passes it.
+  assert.equal(g.decide({ ...codexPr, feedback: [codex(SM), claudeVerdict(SM)] }).state, 'success');
+});
+
+test('S2 carryCandidate: a failed adoption read stops the search', () => {
+  const chain = [{ sha: SM2, first: SM, other: SB2 }, { sha: SM, first: SA, other: SB }];
+  assert.equal(g.carryCandidate({ chain, adoptions: new Map([[SM, g.UNREADABLE], [SA, '2026-11-06T09:00:00Z']]), approvedAt: '2026-11-06T10:00:00Z' }), null);
 });
