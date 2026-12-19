@@ -75,17 +75,34 @@ __GATE_JS__
                 policy = gate.parseOpsPolicy(Buffer.from(data.content, 'base64').toString('utf8'));
               } catch (e) { core.info(`no .ops.yml policy: ${e.status || e.message}`); }
               const issueNumber = gate.linkedIssue(pr.head.ref, pr.body);
-              const readIssue = async (n) => {
-                if (!policy?.agentSafe || !n) return null;
+              // The linked issue, read in every repo whenever the PR names one (the fixed list, decision 0026, #43).
+              // fixedListIssue is what gate.fixedListMark decides on: null for no issue (or a number that is a pull
+              // request), { read: false } for a failed read, which marks the PR. The agent-safe rules get the issue
+              // only where the repo has the tier, as before.
+              let fixedListIssue = null;
+              let linked = null;
+              if (issueNumber) {
                 try {
-                  const { data } = await github.rest.issues.get({ owner, repo, issue_number: n });
-                  return data.pull_request ? null : { number: n, state: data.state, labels: data.labels.map((l) => (typeof l === 'string' ? l : l.name)), body: data.body || '' };
-                } catch (e) { core.info(`linked issue #${n} not readable: ${e.status || e.message}`); return null; }
-              };
-              const issue = await readIssue(issueNumber);
-              // Trial (issue #31): only where .ops.yml on the default branch says pivotal_spec_check: true, and only
-              // when the PR changes a pivotal_paths file, read the spec the linked issue names. Always from the
-              // default branch, never from the PR. Missing, unreadable or not approved: not approved.
+                  const { data } = await github.rest.issues.get({ owner, repo, issue_number: issueNumber });
+                  if (!data.pull_request) {
+                    linked = { number: issueNumber, state: data.state, labels: data.labels.map((l) => (typeof l === 'string' ? l : l.name)), body: data.body || '' };
+                    fixedListIssue = { number: issueNumber, read: true, labels: linked.labels, body: linked.body, pivotalEver: null };
+                  }
+                } catch (e) { core.info(`linked issue #${issueNumber} not readable: ${e.status || e.message}`); fixedListIssue = { number: issueNumber, read: false }; }
+              }
+              // Whether the issue ever carried `pivotal`, from its event history: only when it shows no mark now.
+              // A failed read leaves pivotalEver null, which marks the PR.
+              if (gate.needsLabelHistory(fixedListIssue)) {
+                try {
+                  const events = await github.paginate(github.rest.issues.listEvents, { owner, repo, issue_number: issueNumber, per_page: 100 });
+                  if (Array.isArray(events)) fixedListIssue.pivotalEver = events.some((e) => e?.event === 'labeled' && e.label?.name === gate.FIXED_LIST_LABEL);
+                } catch (e) { core.info(`events of linked issue #${issueNumber} not readable: ${e.status || e.message}`); }
+              }
+              const issue = policy?.agentSafe ? linked : null;
+              // Trial (issue #31, ended by decision 0026, #43): only where .ops.yml on the default branch says
+              // pivotal_spec_check: true, and only when the PR changes a pivotal_paths file, read the spec the linked
+              // issue names, for the job summary only: it no longer changes the tier. Always from the default
+              // branch, never from the PR. Missing, unreadable or not approved: not approved.
               if (issue && policy?.pivotalSpecCheck === true && gate.touchesPivotal(files, policy)) {
                 const specPath = gate.specPathOf(issue.body);
                 let approved = false;
@@ -174,6 +191,7 @@ __GATE_JS__
                 copyContents,
                 manifestContents,
                 carry,
+                fixedListIssue,
               };
               return input;
             }
@@ -287,6 +305,7 @@ __GATE_JS__
               }
               await core.summary.addHeading(`review-gate: ${result.state}`).addList([
                 `risk: ${result.risk} (${result.reasons.join('; ')})`, `review: ${result.review}`, `human-approved: ${result.approved}`,
+                ...(input.fixedListIssue ? [((m) => (m.marked ? m.why : `fixed list: none on linked issue #${input.fixedListIssue.number}`))(gate.fixedListMark(input.fixedListIssue))] : []),
                 ...(result.agentWhy ? [`kept out of risk:agent by: ${result.agentWhy}`] : []),
                 ...(result.risk === 'checked' ? [`in risk:checked because: ${result.reasons.join('; ')}`, `check of this commit: ${result.check || 'none yet'}`] : []),
                 ...input.files.filter((f) => gate.scriptsOnlyManifest(f, input.manifestContents.get(f.filename))).map((f) => `${f.filename}: only scripts changed (not a dependency change)`),

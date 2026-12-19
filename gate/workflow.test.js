@@ -24,8 +24,8 @@ const labelled = (at, extra = {}) => ({ event: 'labeled', label: { name: 'human-
 const run = (sha, at, pr = 1, path = '.github/workflows/pr-gate.yml') => ({ head_sha: sha, created_at: at, path, pull_requests: [{ number: pr }] });
 const code = [{ filename: 'src/app.ts', status: 'modified', patch: '+x', additions: 1 }];
 
-function harness({ headSha = 'H', event = 'pull_request_target', action = 'synchronize', files = code, comments = [], timeline = [], runs = [], labels = [], headRef = 'feature', ops = null, issue = null, openPrs = [], issueEvent = null, pushRef = undefined, reviewComments = [], baseSha = 'BASE', contents = {}, mergeBase = undefined, commits = [{ author: { login: OWNER } }], baseRef = 'main', baseTip = undefined, compareData = {}, rawDiffs = {} }) {
-  const written = []; const added = []; const removed = []; const summary = []; const seenRefs = []; const contentReads = []; const compares = []; const refReads = []; const runReads = [];
+function harness({ headSha = 'H', event = 'pull_request_target', action = 'synchronize', files = code, comments = [], timeline = [], runs = [], labels = [], headRef = 'feature', ops = null, issue = null, openPrs = [], issueEvent = null, pushRef = undefined, reviewComments = [], baseSha = 'BASE', contents = {}, mergeBase = undefined, commits = [{ author: { login: OWNER } }], baseRef = 'main', baseTip = undefined, compareData = {}, rawDiffs = {}, issueEvents = [] }) {
+  const written = []; const added = []; const removed = []; const summary = []; const seenRefs = []; const contentReads = []; const compares = []; const refReads = []; const runReads = []; const issueEventReads = [];
   const github = {
     paginate: async (fn, args) => fn(args),
     rest: {
@@ -39,6 +39,8 @@ function harness({ headSha = 'H', event = 'pull_request_target', action = 'synch
       },
       issues: {
         listEventsForTimeline: async () => timeline,
+        // The linked issue's event history (the fixed list, #43): issueEvents null fails the call.
+        listEvents: async ({ issue_number: n }) => { issueEventReads.push(n); if (issueEvents === null) throw Object.assign(new Error('nf'), { status: 500 }); return issueEvents; },
         get: async ({ issue_number: n }) => { if (!issue || issue.number !== n) throw Object.assign(new Error('nf'), { status: 404 }); return { data: issue }; },
         listComments: async () => comments,
         addLabels: async ({ labels: l }) => added.push(...l),
@@ -85,7 +87,7 @@ function harness({ headSha = 'H', event = 'pull_request_target', action = 'synch
     payload: issueEvent || { action, label: action === 'labeled' ? { name: 'human-approved' } : undefined, pull_request: { number: 1, updated_at: '2026-11-06T10:00:00Z' } },
   };
   const core = { info() {}, warning() {}, summary: { addHeading() { return this; }, addList(l) { summary.push(...l); return this; }, write: async () => {} } };
-  return { github, run: () => script(github, context, core, require), written, added, removed, summary, seenRefs, contentReads, compares, refReads, runReads, gate: () => written.filter((s) => s.context === 'review-gate').at(-1) };
+  return { github, run: () => script(github, context, core, require), written, added, removed, summary, seenRefs, contentReads, compares, refReads, runReads, issueEventReads, gate: () => written.filter((s) => s.context === 'review-gate').at(-1) };
 }
 
 test('workflow: owner approval after the head was first seen passes', async () => {
@@ -670,17 +672,22 @@ const TRIAL_OPS = 'agent_safe: true\npivotal_spec_check: true\npivotal_paths: ["
 const pivotalPr = (extra = {}) => harness({ headRef: 'claude/7', ops: TRIAL_OPS, files: [{ filename: 'src/pages/index.astro', status: 'modified', patch: '+x', additions: 1 }],
   issue: { number: 7, state: 'open', labels: [{ name: 'ready' }], body: 'Builds specs/home.md.' }, comments: [codexComment('H')], runs: [run('H', '2026-11-06T09:00:00Z')], ...extra });
 
-test('workflow: with the trial on, a pivotal file whose issue names an approved spec waits for the check, the spec read from the default branch (#31)', async () => {
+test('workflow: with the trial on, a pivotal file whose issue names an approved spec still waits for human-approved; the spec is read from the default branch for the summary only (#31, ended by decision 0026, #43)', async () => {
   const h = pivotalPr({ contents: { 'main:specs/home.md': '# Home\n\nStatus: approved (27 Nov)\n' } });
   await h.run();
-  assert.equal(h.gate().description, 'risk:checked: waiting for the check of this commit — pivotal path src/pages/index.astro');
+  assert.equal(h.gate().description, 'risk:normal: waiting for human-approved — pivotal path src/pages/index.astro');
   assert.deepEqual(h.contentReads, ['main:specs/home.md']);
-  assert.deepEqual(h.added, ['risk:checked']);
+  assert.deepEqual(h.added, ['risk:normal']);
   assert.ok(h.summary.includes('spec named by the linked issue: specs/home.md (approved on the default branch)'), h.summary.join('\n'));
-  const passed = pivotalPr({ contents: { 'main:specs/home.md': 'Status: approved\n' }, comments: [codexComment('H'), verdict('check', 'H', 'pass')] });
-  await passed.run();
-  assert.equal(passed.gate().state, 'success');
-  assert.equal(passed.gate().description, 'risk:checked: check passed and reviewed — pivotal path src/pages/index.astro');
+  // a passing check no longer passes it; the owner's approval of the head does
+  const checked = pivotalPr({ contents: { 'main:specs/home.md': 'Status: approved\n' }, comments: [codexComment('H'), verdict('check', 'H', 'pass')] });
+  await checked.run();
+  assert.equal(checked.gate().state, 'pending');
+  assert.equal(checked.gate().description, 'risk:normal: waiting for human-approved — pivotal path src/pages/index.astro');
+  const approved = pivotalPr({ contents: { 'main:specs/home.md': 'Status: approved\n' }, labels: ['human-approved'], timeline: [labelled('2026-11-06T10:00:00Z')] });
+  await approved.run();
+  assert.equal(approved.gate().state, 'success');
+  assert.equal(approved.gate().description, 'human-approved and reviewed');
 });
 
 test('workflow: a draft, missing or unnamed spec leaves the pivotal file with the owner (#31)', async () => {
@@ -1006,4 +1013,89 @@ test('workflow S2: an approval of the head itself reads nothing extra', async ()
   assert.equal(h.gate().description, 'human-approved and reviewed');
   assert.deepEqual([h.refReads, h.compares], [[], []]);
   assert.ok(h.runReads.every((s) => s === S2M));
+});
+
+// ---- #43: the fixed list on the linked issue (decision 0026, answer 6a) ----
+const DOCS = [{ filename: 'README.md', status: 'modified', patch: '+x', additions: 1 }];
+const markPr = (extra = {}) => harness({ headRef: 'claude/7', ops: 'agent_safe: true\n', files: DOCS, comments: [codexComment('H')], runs: [run('H', '2026-11-06T09:00:00Z')],
+  issue: { number: 7, state: 'open', labels: [{ name: 'ready' }], body: 'Builds the page.' }, ...extra });
+const WAIT43 = 'risk:normal: waiting for human-approved — ';
+const pivotalEvent = (event) => ({ event, label: { name: 'pivotal' }, actor: { login: OWNER }, created_at: '2026-11-06T08:00:00Z' });
+
+test('workflow: an unmarked linked issue changes nothing; its history is read and the summary says so (#43)', async () => {
+  const h = markPr({ issueEvents: [{ event: 'labeled', label: { name: 'ready' } }] });
+  await h.run();
+  assert.equal(h.gate().state, 'success');
+  assert.deepEqual(h.added, ['risk:low']);
+  assert.ok(h.issueEventReads.length >= 1 && h.issueEventReads.every((n) => n === 7));
+  assert.ok(h.summary.includes('fixed list: none on linked issue #7'), h.summary.join('\n'));
+  // a code change still reaches risk:agent as before
+  const agent = markPr({ files: code });
+  await agent.run();
+  assert.equal(agent.gate().description, 'risk:agent (agent-safe) and reviewed');
+  // no linked issue: nothing read, nothing marked
+  const none = markPr({ headRef: 'feature/x' });
+  await none.run();
+  assert.deepEqual([none.gate().state, none.issueEventReads], ['success', []]);
+  assert.ok(!none.summary.some((l) => l.startsWith('fixed list')));
+});
+
+test('workflow: a linked issue labelled pivotal holds a docs PR for human-approved, with no history read (#43)', async () => {
+  const h = markPr({ issue: { number: 7, state: 'open', labels: [{ name: 'ready' }, { name: 'pivotal' }], body: 'Fixed list: L6' } });
+  await h.run();
+  assert.deepEqual([h.gate().state, h.gate().description], ['pending', `${WAIT43}fixed list L6: linked issue #7`]);
+  assert.deepEqual(h.added, ['risk:normal']);
+  assert.deepEqual(h.issueEventReads, []);
+  assert.ok(h.summary.includes('fixed list L6: linked issue #7'), h.summary.join('\n'));
+  // the line alone marks it too
+  const line = markPr({ issue: { number: 7, state: 'open', labels: [{ name: 'ready' }], body: 'Intro.\n\n**Fixed list:** L2' } });
+  await line.run();
+  assert.equal(line.gate().description, `${WAIT43}fixed list L2: linked issue #7`);
+  // and the owner's approval of the head passes it
+  const approved = markPr({ issue: { number: 7, state: 'open', labels: [{ name: 'pivotal' }], body: '' }, labels: ['human-approved'], timeline: [labelled('2026-11-06T10:00:00Z')] });
+  await approved.run();
+  assert.equal(approved.gate().state, 'success');
+});
+
+test('workflow: taking pivotal off the issue does not clear the mark (#43)', async () => {
+  const h = markPr({ issueEvents: [pivotalEvent('labeled'), pivotalEvent('unlabeled')] });
+  await h.run();
+  assert.deepEqual([h.gate().state, h.gate().description], ['pending', `${WAIT43}fixed list: linked issue #7`]);
+  assert.deepEqual(h.added, ['risk:normal']);
+});
+
+test('workflow: an issue or history that cannot be read marks the PR (#43)', async () => {
+  const history = markPr({ issueEvents: null });
+  await history.run();
+  assert.equal(history.gate().description, `${WAIT43}fixed list: label history of linked issue #7 not readable`);
+  // the issue itself (a 404 here: the harness has no issue #8)
+  const missing = markPr({ headRef: 'claude/8' });
+  await missing.run();
+  assert.equal(missing.gate().description, `${WAIT43}fixed list: linked issue #8 not readable`);
+  assert.deepEqual(missing.issueEventReads, []);
+  // a pull request number is not an issue: nothing to mark
+  const pr = markPr({ issue: { number: 7, state: 'open', labels: [{ name: 'pivotal' }], body: 'Fixed list: L6', pull_request: { url: 'x' } } });
+  await pr.run();
+  assert.equal(pr.gate().state, 'success');
+  assert.deepEqual(pr.issueEventReads, []);
+});
+
+test('workflow: the mark is read in a repo without agent_safe or .ops.yml, which still read from the default branch only (#43)', async () => {
+  for (const ops of [null, 'app: x\n']) {
+    const h = markPr({ ops, issueEvents: [pivotalEvent('labeled')] });
+    await h.run();
+    assert.equal(h.gate().description, `${WAIT43}fixed list: linked issue #7`, String(ops));
+    assert.ok(h.seenRefs.every((r) => r === 'main'));
+    // unmarked, the docs PR is risk:low as before
+    const clean = markPr({ ops });
+    await clean.run();
+    assert.equal(clean.gate().state, 'success', String(ops));
+  }
+});
+
+test('workflow: marking the issue withdraws an earlier pass at once on the issue event (#43)', async () => {
+  const h = markPr({ event: 'issues', issueEvent: { action: 'labeled', label: { name: 'pivotal' }, issue: { number: 7 } }, openPrs: [{ number: 1, head: { ref: 'claude/7' }, body: '' }],
+    issue: { number: 7, state: 'open', labels: [{ name: 'ready' }, { name: 'pivotal' }], body: 'Fixed list: L6' } });
+  await h.run();
+  assert.deepEqual([h.gate().state, h.gate().description], ['pending', `${WAIT43}fixed list L6: linked issue #7`]);
 });

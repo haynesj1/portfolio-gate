@@ -10,9 +10,23 @@ A merge gate for repositories where AI coding agents open pull requests. It sets
 | `risk:low` | docs, added tests, Dependabot patch bumps, deletion-only dead-code removal, approved copies of shared files; never a PR that touches a `pivotal_paths` or `sensitive_paths` file (see below) | nothing more |
 | `risk:agent` | an agent PR that meets every agent-safe rule (opt-in per repo, see below) | nothing more |
 | `risk:checked` | an agent PR kept out of `risk:agent` **only** by its size, a `sensitive_paths` file, a deleted file, or a removed or skipped test (see below) | a `check-verdict` of `pass` for the head commit, or `human-approved` on it |
-| `risk:normal` | everything else, including any PR that touches a `pivotal_paths` file (except under the `pivotal_spec_check` trial, below) | the owner's `human-approved` label on this exact commit |
+| `risk:normal` | everything else, including any PR that touches a `pivotal_paths` file (the short list), and any PR whose linked issue is marked as an item of the fixed list (see below) | the owner's `human-approved` label on this exact commit |
 
 The `.ops.yml` lists (on the default branch) apply before `risk:low` is decided, on both the old and new path of a rename. A PR that changes any `pivotal_paths` file is `risk:normal` whatever the file type, with the reason `pivotal path <name>`. A PR that changes any `sensitive_paths` file is never `risk:low`: it is `risk:checked` or `risk:normal` by the rules below. With no `.ops.yml`, or empty lists, nothing changes. Two cases are decided before the lists are read and are unchanged: approved copies (their content is approved by hash, and every listed copy is a protected path anyway) and Dependabot patch bumps of manifests.
+
+## What always needs the owner: the fixed list (portfolio-ops decision 0026)
+
+Decision 0026 replaces "a pivotal path" with a fixed list of what always needs the owner (L1 to L7: secrets and sign-ins, going live, stored data, security and privacy, money, public text in his name, the rules themselves). The gate reads it in two ways, issue #43:
+
+- **Paths: `pivotal_paths` is the short list.** Each app's `pivotal_paths` holds the paths that carry an item of the list (sign-in, stored data, payments, deploy and release configuration, the rules). A PR that touches one (either path of a rename) is `risk:normal` with the reason `pivotal path <name>`, in every repo, whatever `pivotal_spec_check` says: the checked tier never accepts it. Screens are not on the short list: an app lists them under `sensitive_paths`, which sends an agent PR to the checked tier. An app whose `pivotal_paths` still lists screens keeps asking for them until its `.ops.yml` changes.
+- **The mark on the linked issue.** For an item no path shows (public text in his name, going live), the planner marks the issue with the `pivotal` label and a body line `Fixed list: L6` (answer 6a: the label is kept, with this meaning). When a PR has a linked issue (`claude/<n>`, `codex/<n>`, else the first `Closes #n`), the gate reads it in every repo, with or without `agent_safe`, and the PR is `risk:normal`, before any other tier is decided (approved copies and Dependabot patch bumps included), when the issue:
+  - carries `pivotal`, or **ever** carried it: the gate reads the issue's event history, so taking the label off does not clear the mark;
+  - has a line `Fixed list: <ids>` naming at least one `L<n>` (case-insensitive; a list marker or bold is fine). `Fixed list: none`, or a line naming no id, marks nothing;
+  - could not be read (any error, a 404 included), or its event history could not be read.
+
+  The status reads, for example, `risk:normal: waiting for human-approved — fixed list L6: linked issue #12`, and the job summary repeats it, or says `fixed list: none on linked issue #12`. A linked number that is a pull request is no issue. The history is read only when the issue does not already show the mark. Only the owner's `human-approved` on the head commit passes a marked PR.
+
+Who sets it: the planner and triage add the label and the line; anyone acting with the owner's identity can add it, which only holds more. Nobody clears it by removing the label or the line. What it relies on: a PR names its issue by its branch (an agent's) or its body (anyone's), so a person's PR that names no issue is not read for a mark; and an issue that was never marked is only as good as the planner that wrote it (decision 0026, accepted risks). The caller re-runs the gate when `pivotal` is added to or removed from an issue; an edit that only adds the `Fixed list:` line is read at the next PR event.
 
 ## Answered findings wait for `human-approved`
 
@@ -33,7 +47,7 @@ Most of the owner's approvals are on agent PRs that only need someone to confirm
 - it deletes a file;
 - it removes or skips a test (the test count falls, a test file is deleted or moved out of test discovery, or a skip is added).
 
-Every other agent-safe rule must still hold: the repo has `agent_safe: true`, the branch is `claude/…` or `codex/…`, the linked issue is open, queued and not `pivotal`, and the PR touches no protected path, no `pivotal_paths` file and no dependency or package-manager file (a `package.json` that only changes ordinary scripts is not one; see the agent-safe tier below). The reasons are an allowlist in `gate/gate.js` (`CHECKABLE_REASONS`), so any rule added later keeps a PR at `risk:normal` unless it is added there on purpose. Approved copies come first, as before: a PR whose every file is an approved copy is `risk:low`, and one that is not (a near miss, or a copy plus any other file) touches a protected path, so it is `risk:normal`, never `risk:checked`.
+Every other agent-safe rule must still hold: the repo has `agent_safe: true`, the branch is `claude/…` or `codex/…`, the linked issue is open, queued and not marked (see the fixed list above), and the PR touches no protected path, no `pivotal_paths` file and no dependency or package-manager file (a `package.json` that only changes ordinary scripts is not one; see the agent-safe tier below). The reasons are an allowlist in `gate/gate.js` (`CHECKABLE_REASONS`), so any rule added later keeps a PR at `risk:normal` unless it is added there on purpose. Approved copies come first, as before: a PR whose every file is an approved copy is `risk:low`, and one that is not (a near miss, or a copy plus any other file) touches a protected path, so it is `risk:normal`, never `risk:checked`.
 
 The check and the ruling sessions are started outside the gate. They post their verdicts as PR comments, each bound to a commit:
 
@@ -56,7 +70,9 @@ The caller evaluates the gate when a comment carrying either marker is posted, e
 
 `<reason>` lists every rule that put the PR in the tier (shortened to fit 140 characters), and the job summary repeats it as `in risk:checked because: …`, with the check and ruling it read. "Review clean" means the same as for `risk:agent`: the review of the head commit is clear, or the owner overruled findings with `review:override`; or, from this tier, answered findings that a ruling settled (below). A Codex PR still needs its Claude second review.
 
-### Trial: a pivotal file whose issue names an approved spec (`pivotal_spec_check`)
+### Trial, ended: a pivotal file whose issue names an approved spec (`pivotal_spec_check`)
+
+**Ended by portfolio-ops decision 0026 (issue #43).** `pivotal_paths` is now the short list, so a `pivotal_paths` file is `risk:normal` whatever this key says, and the check never stands in for the owner on one. The key is still read, so the lines still in the apps' `.ops.yml` stay valid, and a value other than `true` or `false` still switches the agent-safe and checked tiers off. Where it is `true`, the gate still reads the spec the issue names and shows it in the job summary; that changes no tier. The key, the read and this section go once the apps have removed the line. What follows is the trial as it was.
 
 Off unless `.ops.yml` on the default branch says `pivotal_spec_check: true` (portfolio-ops decision 0017; issue #31). Where it is on, a `pivotal_paths` file becomes one more reason the checked tier accepts, but only when the issue the PR implements names a spec that is approved:
 
@@ -92,7 +108,7 @@ Because agents act as the owner, a forged verdict is possible. It can only reduc
 
 Off unless the repo's `.ops.yml` **on the default branch** says `agent_safe: true` (the gate never reads the PR's copy, and `.ops.yml` is a protected path). A PR is agent-safe only if all of these hold:
 
-- its branch is `claude/…` or `codex/…`, and it implements a linked issue (`claude/<n>`, `codex/<n>`, or `Closes #n`) that is open, queued (`ready` or `in-progress`) and **not** labelled `pivotal`;
+- its branch is `claude/…` or `codex/…`, and it implements a linked issue (`claude/<n>`, `codex/<n>`, or `Closes #n`) that is open, queued (`ready` or `in-progress`) and **not** marked as an item of the fixed list (labelled `pivotal` now or ever, a `Fixed list:` line, or unreadable; see above);
 - it touches no protected path, no dependency manifest, nothing under `sensitive_paths` or `pivotal_paths` from `.ops.yml`, and deletes no file (a rename is checked on both its old and new path).
   A changed `package.json` (at the root or in a folder) is not a dependency manifest here only when the gate read it at the head commit and at the merge base and both texts show that nothing changed but `scripts` entries: no other key, no script npm runs on install (`preinstall`, `install`, `postinstall`, `prepublish`, `preprepare`, `prepare`, `postprepare`, `dependencies`) or that such a script reaches (named in it as a whole word, transitively, with npm's `pre`/`post` scripts; a wildcard, variable or substitution in a reached script makes every script reached), and no added or changed script that installs or downloads something, itself or through any script it runs (named in it, an npm alias such as `npm t`, or a `pre`/`post` script, transitively). Any package-manager, installer or downloader word (`npm`, `yarn`, `pnpm`, `bun`, `pip`, `curl`, `install`, …; `MANAGER_WORDS` in `gate/gate.js`) counts as installing, except a strict run of a script in the same file (`npm run <script>`, `npm test`, `yarn <script>` and the like, with no flags); a variable, a script wildcard, or a run in another folder or package (`--prefix`, `-w`, `cd`, …) in what it runs keeps it a dependency change. A failed read, a file it cannot parse, a rename, an added or removed file, or a missing patch keeps it a dependency change (issue #34, decision 0023 answer 5a). Lock files and package-manager config are always dependency changes;
 - the number of tests or assertions does not fall, and no test is skipped. Test-declaring and asserting lines are counted separately, removed against added, across the whole PR, so an edited, renamed or moved test is fine; a deleted test file, or one moved out of test discovery, still fails. Added lines count in full only in files a runner finds by name (such as `*.test.ts`, `test_*.py`, `*_test.go`), and not when they are comments; in any other file they can only offset removed lines of that same file. Lines in Markdown files outside test folders are not counted at all (a repo that runs tests from Markdown, such as doctests, should not rely on this tier for Markdown changes);
@@ -106,21 +122,21 @@ A PR that fails only the size, `sensitive_paths`, deleted-file or test rules is 
 agent_safe: true
 agent_max_lines: 400
 checked_tier: true     # default; false makes the PRs below risk:normal again
-pivotal_spec_check: false  # default; true is the trial above (a pivotal file whose issue names an approved spec goes to the check)
-sensitive_paths:       # risk:checked: need a passing check, or human-approved
+sensitive_paths:       # risk:checked: need a passing check, or human-approved (screens go here)
+  - "src/routes/reveal/**"
+  - src/lib/scoring/
+pivotal_paths:         # the short list: paths that carry the fixed list; always human-approved
   - "src/auth/**"
   - db/migrations/
-pivotal_paths:         # core-journey UI that the owner wants to see first
-  - "src/routes/reveal/**"
 ```
 
 When a PR is `risk:normal`, the `review-gate` status description ends with ` — <reason>`, the one rule that kept it out of `risk:agent` (shortened to fit GitHub's 140-character limit), and the job summary repeats it as `kept out of risk:agent by: <reason>`.
 
 Policy parsing fails closed: blank lines and comments inside a path list are skipped, and any line the gate can't read switches the tier off for that repo (everything is `risk:normal`).
 
-Because the tier depends on the linked issue, the caller also listens to `issues` events (closed, reopened, or a `ready` / `in-progress` / `pivotal` label change) and re-evaluates the open PRs that implement that issue. Marking an issue `pivotal` therefore withdraws an earlier agent-safe pass at once. Runs for the same PR can overlap (PR, comment and issue events use different concurrency groups), so any run that publishes a pass re-gathers every input from GitHub afterwards and decides again, republishing if the answer changed. The last writer has therefore always read every input after the last change. A change to `.ops.yml` on the default branch re-evaluates every open PR under the new policy, agent or not, since `pivotal_paths` and `sensitive_paths` apply to every PR: the caller has one narrow `push` trigger (default branch, `.ops.yml` only). That is one gate run per such push, which evaluates the open PRs in turn; no other push starts it. Default-branch pushes only happen by merging a reviewed PR, so this runs trusted code. A push to any other branch runs that branch's own workflow files whatever the default caller says, so the trigger adds no new exposure. A test pins the trigger to exactly that shape. Merge this repo's gate change **before** syncing the caller to app repos, or the older gate will fail on issue events.
+Because the tier depends on the linked issue, the caller also listens to `issues` events (closed, reopened, or a `ready` / `in-progress` / `pivotal` label change) and re-evaluates the open PRs that implement that issue. Marking an issue `pivotal` therefore withdraws an earlier pass at once, in any tier. Runs for the same PR can overlap (PR, comment and issue events use different concurrency groups), so any run that publishes a pass re-gathers every input from GitHub afterwards and decides again, republishing if the answer changed. The last writer has therefore always read every input after the last change. A change to `.ops.yml` on the default branch re-evaluates every open PR under the new policy, agent or not, since `pivotal_paths` and `sensitive_paths` apply to every PR: the caller has one narrow `push` trigger (default branch, `.ops.yml` only). That is one gate run per such push, which evaluates the open PRs in turn; no other push starts it. Default-branch pushes only happen by merging a reviewed PR, so this runs trusted code. A push to any other branch runs that branch's own workflow files whatever the default caller says, so the trigger adds no new exposure. A test pins the trigger to exactly that shape. Merge this repo's gate change **before** syncing the caller to app repos, or the older gate will fail on issue events.
 
-Residual risk, accepted in portfolio-ops decision 0005: agents act with the owner's identity, so they can set issue labels such as `ready` or remove `pivotal`. The path, size and test rules and the review are the real controls; the daily merge audit and the dashboard's auto-merge digest catch the rest.
+Residual risk, accepted in portfolio-ops decision 0005: agents act with the owner's identity, so they can set issue labels such as `ready`. Removing `pivotal` no longer clears it (the gate reads the issue's history, issue #43). The path, size and test rules and the review are the real controls; the daily merge audit and the dashboard's auto-merge digest catch the rest.
 
 ## Approved copies
 
