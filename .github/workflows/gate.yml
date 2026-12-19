@@ -952,7 +952,7 @@ jobs:
 
               return module.exports; })();
             // Approved copies (issue #19): embedded from gate/approved-copies.json at build time.
-            const APPROVED_COPIES = {"files":[{"path":".github/workflows/pr-gate.yml","sha256":["9ba60c485cc46a48d3a61f9133958a0156555301f2b837cd8ae55d1dbceb8afe"]}],"blocks":[{"path":"AGENTS.md","start":"<!-- portfolio-ops:common:start -->","end":"<!-- portfolio-ops:common:end -->","sha256":["44c98b1b8251c9ae802aeafdc5b731e5f8a046e09bc5709f2f4e085cb28b3846"]}]};
+            const APPROVED_COPIES = {"files":[{"path":".github/workflows/pr-gate.yml","sha256":["9ba60c485cc46a48d3a61f9133958a0156555301f2b837cd8ae55d1dbceb8afe"]}],"blocks":[{"path":"AGENTS.md","start":"<!-- portfolio-ops:common:start -->","end":"<!-- portfolio-ops:common:end -->","sha256":["44c98b1b8251c9ae802aeafdc5b731e5f8a046e09bc5709f2f4e085cb28b3846","7423ed3625b2c4c67c67381e96731503c8f87e0d25bbdd5b2a404d553aa13132"]}]};
             const copyReads = new Map(); // `${sha}:${path}` -> decoded text or null, for this run
             const mergeBases = new Map(); // `${base sha}...${head sha}` -> merge-base SHA or null, for this run (#34)
             const { owner, repo } = context.repo;
