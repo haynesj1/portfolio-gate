@@ -488,7 +488,7 @@ test('workflow: the approved list holds the shared AGENTS.md block, embedded as 
   const g = require('./gate');
   assert.equal(g.approvedListError(approvedFile), null);
   assert.deepEqual(approvedFile.blocks, [{ path: 'AGENTS.md', start: '<!-- portfolio-ops:common:start -->', end: '<!-- portfolio-ops:common:end -->',
-    sha256: ['44c98b1b8251c9ae802aeafdc5b731e5f8a046e09bc5709f2f4e085cb28b3846'] }]);
+    sha256: ['44c98b1b8251c9ae802aeafdc5b731e5f8a046e09bc5709f2f4e085cb28b3846', '7423ed3625b2c4c67c67381e96731503c8f87e0d25bbdd5b2a404d553aa13132'] }]);
   // The built workflow embeds the same list (the build only adds the caller's hash to its file entry).
   const embedded = JSON.parse(/const APPROVED_COPIES = (.*);$/m.exec(yml)[1]);
   const expected = structuredClone(approvedFile);
