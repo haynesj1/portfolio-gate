@@ -2119,6 +2119,44 @@ test('#43: the label history counts only from the cut-over, and fails closed', (
   assert.equal(g.fixedListMark(readIssue({ pivotalEver: g.labelledSinceCutOver(null) })).marked, true);
 });
 
+test('#43: a Fixed list line in inline code counts', () => {
+  for (const body of ['`Fixed list: L6`', 'Fixed list: `L6`', '- `Fixed list:` `L6`', '**`Fixed list: L6`**', '| `Fixed list` | `L6` |']) assert.deepEqual(g.fixedListItems(body), ['L6'], body);
+});
+
+test('#43: the body is read in linear time; a body over the cap marks', () => {
+  const size = 64 * 1024 - 2;
+  const shapes = {
+    'blank lines': '\n'.repeat(size),
+    'list markers': '-\n'.repeat(size / 2),
+    'quote marks': '>\n'.repeat(size / 2),
+    'numbered markers': '1.\n'.repeat(Math.floor(size / 3)),
+    'long marker lines': `${'- '.repeat(5000)}\n`.repeat(6),
+    'digits': `${'1'.repeat(10000)}\n`.repeat(6),
+    'unclosed comments': '<!--'.repeat(size / 4),
+    'unclosed fences': '```\n````\n'.repeat(Math.floor(size / 9)),
+    'growing fences': Array.from({ length: 300 }, (_, i) => '`'.repeat(3 + i)).join('\n'),
+    'fixed list words': 'fixed list fixed list\n'.repeat(Math.floor(size / 22)),
+  };
+  for (const [name, body] of Object.entries(shapes)) {
+    assert.ok(body.length <= g.FIXED_LIST_BODY_MAX, name);
+    const t = process.hrtime.bigint();
+    assert.deepEqual(g.fixedListItems(body), [], name);
+    const ms = Number(process.hrtime.bigint() - t) / 1e6;
+    assert.ok(ms < 500, `${name}: ${ms} ms`);
+  }
+  // still found at the end of such a body
+  assert.deepEqual(g.fixedListItems(`${'-\n'.repeat(30000)}Fixed list: L2`), ['L2']);
+  // over the cap: not read, and the issue is marked
+  const long = `Fixed list: none\n${'x'.repeat(g.FIXED_LIST_BODY_MAX)}`;
+  assert.equal(g.fixedListItems(long), null);
+  assert.deepEqual(g.fixedListMark(readIssue({ body: long })), { marked: true, why: 'fixed list: body of linked issue #7 too long to read', items: [] });
+  assert.equal(g.needsLabelHistory(readIssue({ body: long })), false);
+  // the items the workflow read once are used as given
+  assert.equal(g.fixedListMark(readIssue({ body: '', items: ['L5'] })).why, 'fixed list L5: linked issue #7');
+  assert.equal(g.fixedListMark(readIssue({ body: 'Fixed list: L5', items: null })).marked, true);
+  assert.equal(g.fixedListMark(readIssue({ body: 'Fixed list: L5', items: 'x' })).why, 'fixed list L5: linked issue #7');
+});
+
 test('#43: the label is compared case-insensitively', () => {
   for (const name of ['pivotal', 'Pivotal', 'PIVOTAL']) assert.equal(g.isFixedListLabel(name), true, name);
   for (const name of [null, undefined, '', 'pivotal-x', ' pivotal', 7]) assert.equal(g.isFixedListLabel(name), false, String(name));

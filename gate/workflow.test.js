@@ -1072,6 +1072,15 @@ test('workflow: an old-meaning pivotal label (before the cut-over) is cleared by
   assert.equal(noTime.gate().description, `${WAIT43}fixed list: linked issue #7`);
 });
 
+test('workflow: the body is read once per gather; an over-long body marks (#43)', async () => {
+  const h = markPr({ issue: { number: 7, state: 'open', labels: [{ name: 'ready' }], body: 'x'.repeat(70000) } });
+  await h.run();
+  assert.deepEqual([h.gate().description, h.issueEventReads], [`${WAIT43}fixed list: body of linked issue #7 too long to read`, []]);
+  const once = markPr({ issue: { number: 7, state: 'open', labels: [{ name: 'ready' }], body: '`Fixed list: L6`' } });
+  await once.run();
+  assert.equal(once.gate().description, `${WAIT43}fixed list L6: linked issue #7`);
+});
+
 test('workflow: taking pivotal off the issue does not clear a mark given from the cut-over on (#43)', async () => {
   const h = markPr({ issueEvents: [pivotalEvent('labeled'), pivotalEvent('unlabeled')] });
   await h.run();

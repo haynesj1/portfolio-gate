@@ -86,7 +86,8 @@ __GATE_JS__
                   const { data } = await github.rest.issues.get({ owner, repo, issue_number: issueNumber });
                   if (!data.pull_request) {
                     linked = { number: issueNumber, state: data.state, labels: data.labels.map((l) => (typeof l === 'string' ? l : l.name)), body: data.body || '' };
-                    fixedListIssue = { number: issueNumber, read: true, labels: linked.labels, body: linked.body, pivotalEver: null };
+                    // The body's Fixed list lines are read once per gather (gate.fixedListItems) and passed on as `items`.
+                    fixedListIssue = { number: issueNumber, read: true, labels: linked.labels, body: linked.body, items: gate.fixedListItems(linked.body), pivotalEver: null };
                   }
                 } catch (e) { core.info(`linked issue #${issueNumber} not readable: ${e.status || e.message}`); fixedListIssue = { number: issueNumber, read: false }; }
               }
