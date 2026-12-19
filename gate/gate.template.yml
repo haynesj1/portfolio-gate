@@ -33,6 +33,7 @@ __GATE_JS__
             // Approved copies (issue #19): embedded from gate/approved-copies.json at build time.
             const APPROVED_COPIES = __APPROVED_COPIES__;
             const copyReads = new Map(); // `${sha}:${path}` -> decoded text or null, for this run
+            const mergeBases = new Map(); // `${base sha}...${head sha}` -> merge-base SHA or null, for this run (#34)
             const { owner, repo } = context.repo;
             // Reads every input the gate decides on, fresh from GitHub.
             async function gather(number) {
@@ -106,13 +107,39 @@ __GATE_JS__
                     try {
                       const { data } = await github.rest.repos.getContent({ owner, repo, path, ref: sha });
                       return gate.decodeContent(data, path);
-                    } catch (e) { core.info(`approved copy ${path}@${sha} not readable: ${e.status || e.message}`); return null; }
+                    } catch (e) { core.info(`${path}@${sha} not readable: ${e.status || e.message}`); return null; }
                   })());
                 }
                 return copyReads.get(key);
               };
               for (const { path, kind } of gate.approvedCopyPlan(APPROVED_COPIES, files) || []) {
                 copyContents.set(path, { head: await readAt(path, headSha), base: kind === 'block' ? await readAt(path, pr.base?.sha) : null });
+              }
+              // package.json scripts (issue #34): only for an agent PR in a repo with the agent-safe tier and a
+              // linked issue (agentSafe needs all three before the file can matter), and only for a package.json
+              // that is modified with a patch (gate.manifestReadPlan). One compare for the merge base, the commit
+              // GitHub's file list is diffed against, then each file at that SHA and at the head SHA, never by
+              // branch name. Cached for this run like the approved copies. Anything that fails is null, and a null
+              // keeps the file a dependency change.
+              const manifestContents = new Map();
+              const manifestPaths = policy?.agentSafe && issue && /^(claude|codex)\//.test(pr.head.ref || '') ? gate.manifestReadPlan(files) : [];
+              if (manifestPaths.length) {
+                const basehead = `${pr.base?.sha}...${headSha}`;
+                if (!mergeBases.has(basehead)) {
+                  mergeBases.set(basehead, (async () => {
+                    if (![pr.base?.sha, headSha].every((s) => typeof s === 'string' && /^[0-9a-f]{40,64}$/.test(s))) return null;
+                    try {
+                      const { data } = await github.rest.repos.compareCommitsWithBasehead({ owner, repo, basehead, per_page: 1 });
+                      const sha = data?.merge_base_commit?.sha;
+                      return typeof sha === 'string' && /^[0-9a-f]{40,64}$/.test(sha) ? sha : null;
+                    } catch (e) { core.info(`merge base of ${basehead} not readable: ${e.status || e.message}`); return null; }
+                  })());
+                }
+                const mergeBase = await mergeBases.get(basehead);
+                // No merge base: nothing to compare against, so no reads (and no entries: a dependency change).
+                for (const path of mergeBase ? manifestPaths : []) {
+                  manifestContents.set(path, { head: await readAt(path, headSha), base: await readAt(path, mergeBase) });
+                }
               }
               const input = {
                 author: pr.user.login,
@@ -140,6 +167,7 @@ __GATE_JS__
                 forcePushTimes,
                 approvedCopies: APPROVED_COPIES,
                 copyContents,
+                manifestContents,
               };
               return input;
             }
@@ -189,6 +217,7 @@ __GATE_JS__
                 `risk: ${result.risk} (${result.reasons.join('; ')})`, `review: ${result.review}`, `human-approved: ${result.approved}`,
                 ...(result.agentWhy ? [`kept out of risk:agent by: ${result.agentWhy}`] : []),
                 ...(result.risk === 'checked' ? [`in risk:checked because: ${result.reasons.join('; ')}`, `check of this commit: ${result.check || 'none yet'}`] : []),
+                ...input.files.filter((f) => gate.scriptsOnlyManifest(f, input.manifestContents.get(f.filename))).map((f) => `${f.filename}: only scripts changed (not a dependency change)`),
                 ...(input.issue?.spec ? [`spec named by the linked issue: ${input.issue.spec.path || 'none'}${input.issue.spec.path ? (input.issue.spec.approved ? ' (approved on the default branch)' : ' (not approved on the default branch)') : ''}`] : []),
                 `ruling for this commit: ${result.ruling || 'none'}${result.settled ? ' (answered findings settled)' : ''}`,
               ]).write();

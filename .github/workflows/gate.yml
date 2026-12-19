@@ -106,6 +106,161 @@ jobs:
                 return { low: false, why: `code change ${filename}` };
               }
 
+              // A package.json that only changes ordinary scripts (issue #34; portfolio-ops decision 0023, answer 5a). The file
+              // name alone makes package.json a dependency change; it stops being one only when the workflow read the file at the
+              // head SHA and at the merge base, and this check shows from both texts that nothing but `scripts` changed, no script
+              // npm runs on install changed, and no added or changed script installs something. An allowlist, so a key npm adds
+              // later is held. Anything it cannot show (a failed read, a parse error, a rename, no patch) is a dependency change.
+              const PACKAGE_JSON = /(^|\/)package\.json$/;
+              // Scripts npm runs on `npm install` / `npm ci`: never passed, however they change.
+              const INSTALL_SCRIPTS = ['preinstall', 'install', 'postinstall', 'prepublish', 'preprepare', 'prepare', 'postprepare', 'dependencies'];
+              // A script value that may install something (Codex P2s on #35: a list of install spellings always misses one, such as
+              // `yarn --frozen-lockfile`). So it is inverted: any package manager, installer or downloader named as a whole word
+              // (case-insensitive; `.` and `/` separate words, so `npm.cmd` and `node_modules/.bin/yarn` count) holds the script,
+              // except where that word does nothing but run a script of this same file, read strictly (no flags in between):
+              //   - `npm`, `pnpm`, `yarn`, `yarnpkg` or `bun`, then `run` or `run-script`, then the name of a script in the file;
+              //   - `npm test`, `npm t`, `npm tst`, `npm start`, `npm stop`, `npm restart`;
+              //   - `yarn`, `yarnpkg` or `pnpm`, then the name of a script in the file that is not one of their own commands
+              //     (MANAGER_COMMANDS; a name on that list is held).
+              // After the script name only arguments for the script may follow (` -- …`), up to the end of that command (`&&`, `;`,
+              // `|`, `)` or the end). The forms match lower-case words only, so `NPM run build` holds. Anything else holds.
+              const MANAGER_WORDS = ['npm', 'npx', 'pnpm', 'pnpx', 'yarn', 'yarnpkg', 'bun', 'bunx', 'corepack', 'pip', 'pip[0-9][0-9.]*', 'pipx',
+                'pip-sync', 'ensurepip', 'easy_install', 'uv', 'uvx', 'poetry', 'pdm', 'conda', 'mamba', 'micromamba', 'pixi', 'gem', 'bundle', 'bundler',
+                'cargo', 'rustup', 'brew', 'deno', 'go', 'apt', 'apt-get', 'apk', 'dnf', 'yum', 'zypper', 'pacman', 'choco', 'winget', 'scoop',
+                'composer', 'nix', 'nix-env', 'nvm', 'fnm', 'volta', 'asdf', 'mise', 'patch-package', 'install', 'curl', 'wget', 'aria2c'];
+              const MANAGER_WORD = new RegExp(`(?<![A-Za-z0-9_-])(?:${MANAGER_WORDS.join('|')})(?![A-Za-z0-9_-])`, 'gi');
+              // yarn's (classic and berry) and pnpm's own commands: `yarn <one of these>` never runs a script of that name.
+              const MANAGER_COMMANDS = new Set(('add audit autoclean bin cache check config constraints create dedupe deploy dlx doctor env exec explain fetch '
+                + 'generate-lock-entry global help i import info init install licenses link list ls login logout node npm outdated owner pack patch '
+                + 'patch-commit plugin policies prune publish rb rebuild remove rm root run run-script sdks search server set setup stage store tag team '
+                + 'unlink unplug up update upgrade upgrade-interactive version versions why workspace workspaces x').split(' '));
+              const SCRIPT_TAIL = String.raw`(?:\s+--(?=\s|$)[^;&|)]*)?\s*(?:$|[;&|)])`;
+              const RUNS_SCRIPT = new RegExp(String.raw`^\s+(?:run|run-script)\s+(["']?)([^\s"';&|)]+)\1` + SCRIPT_TAIL);
+              const NPM_ALIAS = new RegExp(String.raw`^\s+(?:test|t|tst|start|stop|restart)` + SCRIPT_TAIL);
+              const BARE_SCRIPT = new RegExp(String.raw`^\s+(["']?)([^\s"';&|)-][^\s"';&|)]*)\1` + SCRIPT_TAIL);
+              function onlyRunsScript(word, rest, scripts) {
+                const named = (m) => !!m && Object.hasOwn(scripts, m[2]);
+                if (['npm', 'pnpm', 'yarn', 'yarnpkg', 'bun'].includes(word) && named(RUNS_SCRIPT.exec(rest))) return true;
+                if (word === 'npm' && NPM_ALIAS.test(rest)) return true;
+                if (['yarn', 'yarnpkg', 'pnpm'].includes(word)) { const m = BARE_SCRIPT.exec(rest); if (named(m) && !MANAGER_COMMANDS.has(m[2])) return true; }
+                return false;
+              }
+              // scripts: the version the value is from (the head). True when the value may install something.
+              function mayInstall(value, scripts) {
+                for (const v of [value, value.replace(/["'\\]/g, '')]) {
+                  for (const m of v.matchAll(MANAGER_WORD)) {
+                    if (!onlyRunsScript(m[0], v.slice(m.index + m[0].length), scripts)) return true;
+                  }
+                }
+                return false;
+              }
+              // Deep equality of two values from JSON.parse.
+              function sameJson(a, b) {
+                if (a === b) return true;
+                if (Array.isArray(a) || Array.isArray(b)) return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((x, i) => sameJson(x, b[i]));
+                if (!isPlainObject(a) || !isPlainObject(b)) return false;
+                const keys = Object.keys(a);
+                return keys.length === Object.keys(b).length && keys.every((k) => Object.hasOwn(b, k) && sameJson(a[k], b[k]));
+              }
+              // One script can run another (Codex P2s on #35), so the rules below follow scripts through each other. From a set of
+              // start scripts, `reach` collects every script they can run in one version of the file: a script reaches another when
+              // its value names it as a whole word (`npm run build`, `yarn build`, `pnpm build`, `npm run-script build`,
+              // `node --run build`, `run-s build lint`), or names an npm alias of it (`npm t` / `npm tst` run `test`, `npm restart`
+              // runs `restart`, `stop` and `start`); and npm's `pre<name>` / `post<name>` of a reached script are reached too. Not a
+              // shell parser: quotes and backslashes are dropped before matching (so `"bu""ild"` still names `build`). It returns
+              // null, meaning "cannot tell", when a reached value holds a variable or substitution (`$`, a backtick, `%`), a glob or
+              // brace in a word with no `/` (a script wildcard such as `build:*`; a file glob such as `tests/**/*.test.ts` has a
+              // `/`), or runs scripts in another folder or package that this file does not hold (SCRIPT_ELSEWHERE), or when any
+              // script name has a character outside SCRIPT_NAME.
+              const SCRIPT_NAME = /^[A-Za-z0-9_:.\-@+]+$/;
+              const SCRIPT_NAME_CHAR = /[A-Za-z0-9_:.\-/@+]/;
+              const SCRIPT_VARIABLE = /[$`%]/;
+              const SCRIPT_WILDCARD = /[*?[\]{}]/;
+              const SCRIPT_ELSEWHERE = /(?:^|\s)(?:--prefix|--workspaces?|-ws?|-C|--cwd|--dir|--filter|-F|-r|--recursive)(?=[\s=]|$)|\b(?:cd|pushd)\s|\b(?:lerna|turbo|nx|explore|workspace|workspaces)\b/;
+              const SCRIPT_ALIASES = new Map([['t', ['test']], ['tst', ['test']], ['restart', ['stop', 'start']]]);
+              const unquote = (value) => value.replace(/["'\\]/g, '');
+              function namesScript(value, name) {
+                for (let i = value.indexOf(name); i !== -1; i = value.indexOf(name, i + 1)) {
+                  const before = value[i - 1]; const after = value[i + name.length];
+                  if ((before === undefined || !SCRIPT_NAME_CHAR.test(before)) && (after === undefined || !SCRIPT_NAME_CHAR.test(after))) return true;
+                }
+                return false;
+              }
+              const scriptDoubt = (value) => SCRIPT_VARIABLE.test(value) || SCRIPT_ELSEWHERE.test(value)
+                || value.split(/\s+/).some((word) => SCRIPT_WILDCARD.test(word) && !word.includes('/'));
+              // scripts: one version's scripts. starts: names to start from. names: every script name in either version.
+              // Returns the Set of reached names (missing ones included), or null.
+              function reach(scripts, starts, names) {
+                if (!starts.length) return new Set();
+                if (names.some((n) => !SCRIPT_NAME.test(n))) return null;
+                const reached = new Set();
+                const todo = [...starts];
+                while (todo.length) {
+                  const n = todo.pop();
+                  if (reached.has(n)) continue;
+                  reached.add(n);
+                  for (const hook of [`pre${n}`, `post${n}`]) if (names.includes(hook)) todo.push(hook);
+                  if (!Object.hasOwn(scripts, n)) continue;
+                  const value = unquote(scripts[n]);
+                  if (scriptDoubt(value)) return null;
+                  for (const m of names) if (namesScript(value, m)) todo.push(m);
+                  for (const [word, targets] of SCRIPT_ALIASES) if (namesScript(value, word)) todo.push(...targets);
+                }
+                return reached;
+              }
+              const stringScripts = (s) => isPlainObject(s) && Object.values(s).every((v) => typeof v === 'string');
+              // file: the PR's file entry. contents: { head, base }, the decoded text at the head SHA and the merge base (null
+              // where a read failed). True only when every rule above holds; false for anything else, an exception included.
+              function scriptsOnlyManifest(file, contents) {
+                try {
+                  if (!isPlainObject(file) || typeof file.filename !== 'string' || !PACKAGE_JSON.test(file.filename)) return false;
+                  if (file.status !== 'modified' || file.previous_filename) return false;
+                  if (typeof file.patch !== 'string' || !file.patch) return false;
+                  if (!isPlainObject(contents)) return false;
+                  const { head, base } = contents;
+                  if (typeof head !== 'string' || typeof base !== 'string' || head.startsWith('\uFEFF') || base.startsWith('\uFEFF')) return false;
+                  const h = JSON.parse(head);
+                  const b = JSON.parse(base);
+                  if (!isPlainObject(h) || !isPlainObject(b)) return false;
+                  for (const k of new Set([...Object.keys(h), ...Object.keys(b)])) {
+                    if (k === 'scripts') continue;
+                    if (!Object.hasOwn(h, k) || !Object.hasOwn(b, k) || !sameJson(h[k], b[k])) return false;
+                  }
+                  const inHead = Object.hasOwn(h, 'scripts');
+                  if (inHead !== Object.hasOwn(b, 'scripts')) return false;
+                  if (!inHead) return true;
+                  const hs = h.scripts; const bs = b.scripts;
+                  if (!stringScripts(hs) || !stringScripts(bs)) return false;
+                  for (const k of INSTALL_SCRIPTS) if (Object.hasOwn(hs, k) !== Object.hasOwn(bs, k) || hs[k] !== bs[k]) return false;
+                  // Every script that was added, removed or changed. Held when an install hook reaches it in either version (the
+                  // hook's behaviour changed). A removed script installs nothing (a caller of it now fails), so nothing more is
+                  // asked of it. An added or changed one is held when it, or anything it reaches in the head (its pre/post scripts
+                  // included), installs something, or when that cannot be told.
+                  const names = [...new Set([...Object.keys(hs), ...Object.keys(bs)])];
+                  const hooksIn = (scripts) => INSTALL_SCRIPTS.filter((k) => Object.hasOwn(scripts, k));
+                  const reachHead = reach(hs, hooksIn(hs), names);
+                  const reachBase = reach(bs, hooksIn(bs), names);
+                  for (const k of names) {
+                    if (Object.hasOwn(hs, k) === Object.hasOwn(bs, k) && hs[k] === bs[k]) continue;
+                    if (!reachHead || !reachBase || reachHead.has(k) || reachBase.has(k)) return false;
+                    if (!Object.hasOwn(hs, k)) continue;
+                    const runs = reach(hs, [k], names);
+                    if (!runs || [...runs].some((n) => Object.hasOwn(hs, n) && mayInstall(hs[n], hs))) return false;
+                  }
+                  return true;
+                } catch { return false; }
+              }
+              // Which package.json files the workflow reads for scriptsOnlyManifest: changed ones that are modified (not renamed)
+              // and have a patch. Every other file needs no read: it is a dependency change by name, or not one at all.
+              const manifestReadPlan = (files) => (Array.isArray(files) ? files : [])
+                .filter((f) => isPlainObject(f) && typeof f.filename === 'string' && PACKAGE_JSON.test(f.filename)
+                  && f.status === 'modified' && !f.previous_filename && typeof f.patch === 'string' && f.patch !== '')
+                .map((f) => f.filename);
+              // Is `name`, one path of file `f`, a package.json the gate showed is not a dependency change? `contents` is the
+              // workflow's Map path → { head, base }; a missing Map or entry means no.
+              const scriptsOnlyFor = (f, name, contents) => name === f.filename && PACKAGE_JSON.test(name)
+                && contents instanceof Map && scriptsOnlyManifest(f, contents.get(name));
+
               // Agent-safe tier (portfolio-ops decision 0005). Opt-in per repo through
               // `.ops.yml` on the default branch (a protected path, so agents can't change
               // it in a PR). A PR qualifies only if it is an agent PR for a linked, queued,
@@ -239,7 +394,9 @@ jobs:
               // checked tier needs all of them); `why` is the first, the one the status names.
               // The repo, branch and issue rules stop at the first failure: none of them is
               // a reason the checked tier accepts, so nothing after them can matter.
-              function agentSafe({ headRef, files, policy, issue }) {
+              // manifestContents: Map path → { head, base } of package.json texts (issue #34); absent means every package.json
+              // is a dependency change, as before.
+              function agentSafe({ headRef, files, policy, issue, manifestContents }) {
                 const no = (code, why) => ({ ok: false, why, reasons: [{ code, why }] });
                 if (!policy?.agentSafe) return no('not-enabled', 'agent-safe tier not enabled for this repo');
                 if (!/^(claude|codex)\//.test(headRef || '')) return no('branch', 'not an agent branch');
@@ -252,7 +409,7 @@ jobs:
                 for (const f of files) {
                   // A rename touches two paths: both must be allowed.
                   for (const name of pathsOf(f)) {
-                    if (isDependencyFile(name) || isPackageConfig(name)) add('dependency', `dependency or package-manager file ${name}`);
+                    if ((isDependencyFile(name) || isPackageConfig(name)) && !scriptsOnlyFor(f, name, manifestContents)) add('dependency', `dependency or package-manager file ${name}`);
                     if (matchesAny(name, policy.sensitive)) add('sensitive', `sensitive path ${name}`);
                     if (matchesAny(name, policy.pivotal)) add('pivotal', `pivotal path ${name}`);
                   }
@@ -425,7 +582,8 @@ jobs:
               // commits: authors of every commit on the PR (logins), used so that code
               // pushed onto a Dependabot branch by anyone else loses the Dependabot path.
               // approvedCopies / copyContents: see approvedCopy above (absent: no approved copies).
-              function classify({ author, title, labels, files, commitAuthors = [], headRef, policy, issue, approvedCopies, copyContents }) {
+              // manifestContents: see agentSafe (absent: every package.json is a dependency change).
+              function classify({ author, title, labels, files, commitAuthors = [], headRef, policy, issue, approvedCopies, copyContents, manifestContents }) {
                 const copy = approvedCopy({ list: approvedCopies, files, contents: copyContents });
                 if (copy.ok) return { risk: 'low', reasons: copy.reasons, agentWhy: null };
                 const protectedPaths = files.flatMap(pathsOf).filter(isProtected);
@@ -457,7 +615,7 @@ jobs:
                 const results = files.flatMap((f) => (pathsOf(f).length > 1 ? [classifyFile(f), classifyFile({ ...f, filename: f.previous_filename })] : [classifyFile(f)]));
                 const blockers = results.filter((r) => !r.low).map((r) => r.why);
                 if (!blockers.length && !sensitive.length && !pivotal.length) return { risk: 'low', reasons: [...new Set(results.map((r) => r.why))], agentWhy: null };
-                const safe = agentSafe({ headRef, files, policy, issue });
+                const safe = agentSafe({ headRef, files, policy, issue, manifestContents });
                 if (safe.ok) return { risk: 'agent', reasons: [safe.why], agentWhy: null };
                 // risk:checked: reasons are the rules that put it there, all from the allowlist.
                 if (checkedTier(safe, policy, issue)) return { risk: 'checked', reasons: [...new Set(safe.reasons.map((r) => r.why))], agentWhy: safe.why };
@@ -790,12 +948,13 @@ jobs:
                 return { risk, reasons, agentWhy, review, secondReview: second, overridden, approved, check, ruling: ruling?.result ?? null, settled, state, description };
               }
 
-              module.exports = { specPathOf, specApproved, pivotalByCheck, touchesPivotal, checkVerdict, rulingVerdict, rulingCovers, markerLine, VERDICT_MARKERS, CHECKABLE_REASONS, approvedListError, approvedCopyPlan, approvedCopy, decodeContent, copyHash, ACTIONS_BOT, codexFindingsAnswered, secondReview, pathsOf, countTestLines, countPrTestLines, REMOVED_TEST_LINE, parseOpsPolicy, globToRegExp, linkedIssue, agentSafe, classify, classifyFile, isPatchBump, verdictFor, reviewState, humanApproved, reviewOverridden, decide };
+              module.exports = { scriptsOnlyManifest, manifestReadPlan, specPathOf, specApproved, pivotalByCheck, touchesPivotal, checkVerdict, rulingVerdict, rulingCovers, markerLine, VERDICT_MARKERS, CHECKABLE_REASONS, approvedListError, approvedCopyPlan, approvedCopy, decodeContent, copyHash, ACTIONS_BOT, codexFindingsAnswered, secondReview, pathsOf, countTestLines, countPrTestLines, REMOVED_TEST_LINE, parseOpsPolicy, globToRegExp, linkedIssue, agentSafe, classify, classifyFile, isPatchBump, verdictFor, reviewState, humanApproved, reviewOverridden, decide };
 
               return module.exports; })();
             // Approved copies (issue #19): embedded from gate/approved-copies.json at build time.
             const APPROVED_COPIES = {"files":[{"path":".github/workflows/pr-gate.yml","sha256":["9ba60c485cc46a48d3a61f9133958a0156555301f2b837cd8ae55d1dbceb8afe"]}],"blocks":[{"path":"AGENTS.md","start":"<!-- portfolio-ops:common:start -->","end":"<!-- portfolio-ops:common:end -->","sha256":["44c98b1b8251c9ae802aeafdc5b731e5f8a046e09bc5709f2f4e085cb28b3846"]}]};
             const copyReads = new Map(); // `${sha}:${path}` -> decoded text or null, for this run
+            const mergeBases = new Map(); // `${base sha}...${head sha}` -> merge-base SHA or null, for this run (#34)
             const { owner, repo } = context.repo;
             // Reads every input the gate decides on, fresh from GitHub.
             async function gather(number) {
@@ -869,13 +1028,39 @@ jobs:
                     try {
                       const { data } = await github.rest.repos.getContent({ owner, repo, path, ref: sha });
                       return gate.decodeContent(data, path);
-                    } catch (e) { core.info(`approved copy ${path}@${sha} not readable: ${e.status || e.message}`); return null; }
+                    } catch (e) { core.info(`${path}@${sha} not readable: ${e.status || e.message}`); return null; }
                   })());
                 }
                 return copyReads.get(key);
               };
               for (const { path, kind } of gate.approvedCopyPlan(APPROVED_COPIES, files) || []) {
                 copyContents.set(path, { head: await readAt(path, headSha), base: kind === 'block' ? await readAt(path, pr.base?.sha) : null });
+              }
+              // package.json scripts (issue #34): only for an agent PR in a repo with the agent-safe tier and a
+              // linked issue (agentSafe needs all three before the file can matter), and only for a package.json
+              // that is modified with a patch (gate.manifestReadPlan). One compare for the merge base, the commit
+              // GitHub's file list is diffed against, then each file at that SHA and at the head SHA, never by
+              // branch name. Cached for this run like the approved copies. Anything that fails is null, and a null
+              // keeps the file a dependency change.
+              const manifestContents = new Map();
+              const manifestPaths = policy?.agentSafe && issue && /^(claude|codex)\//.test(pr.head.ref || '') ? gate.manifestReadPlan(files) : [];
+              if (manifestPaths.length) {
+                const basehead = `${pr.base?.sha}...${headSha}`;
+                if (!mergeBases.has(basehead)) {
+                  mergeBases.set(basehead, (async () => {
+                    if (![pr.base?.sha, headSha].every((s) => typeof s === 'string' && /^[0-9a-f]{40,64}$/.test(s))) return null;
+                    try {
+                      const { data } = await github.rest.repos.compareCommitsWithBasehead({ owner, repo, basehead, per_page: 1 });
+                      const sha = data?.merge_base_commit?.sha;
+                      return typeof sha === 'string' && /^[0-9a-f]{40,64}$/.test(sha) ? sha : null;
+                    } catch (e) { core.info(`merge base of ${basehead} not readable: ${e.status || e.message}`); return null; }
+                  })());
+                }
+                const mergeBase = await mergeBases.get(basehead);
+                // No merge base: nothing to compare against, so no reads (and no entries: a dependency change).
+                for (const path of mergeBase ? manifestPaths : []) {
+                  manifestContents.set(path, { head: await readAt(path, headSha), base: await readAt(path, mergeBase) });
+                }
               }
               const input = {
                 author: pr.user.login,
@@ -903,6 +1088,7 @@ jobs:
                 forcePushTimes,
                 approvedCopies: APPROVED_COPIES,
                 copyContents,
+                manifestContents,
               };
               return input;
             }
@@ -952,6 +1138,7 @@ jobs:
                 `risk: ${result.risk} (${result.reasons.join('; ')})`, `review: ${result.review}`, `human-approved: ${result.approved}`,
                 ...(result.agentWhy ? [`kept out of risk:agent by: ${result.agentWhy}`] : []),
                 ...(result.risk === 'checked' ? [`in risk:checked because: ${result.reasons.join('; ')}`, `check of this commit: ${result.check || 'none yet'}`] : []),
+                ...input.files.filter((f) => gate.scriptsOnlyManifest(f, input.manifestContents.get(f.filename))).map((f) => `${f.filename}: only scripts changed (not a dependency change)`),
                 ...(input.issue?.spec ? [`spec named by the linked issue: ${input.issue.spec.path || 'none'}${input.issue.spec.path ? (input.issue.spec.approved ? ' (approved on the default branch)' : ' (not approved on the default branch)') : ''}`] : []),
                 `ruling for this commit: ${result.ruling || 'none'}${result.settled ? ' (answered findings settled)' : ''}`,
               ]).write();
