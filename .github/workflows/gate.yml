@@ -40,8 +40,12 @@ jobs:
 
               const PROTECTED = [
                 /^\.github\//, /^AGENTS\.md$/, /^CLAUDE\.md$/, /^\.ops\.yml$/, /^\.claude\//,
-                /^specs\//, /^docs\/vision\.md$/, /^docs\/features\.json$/, /^docs\/decisions\//,
+                /^docs\/vision\.md$/, /^docs\/decisions\//,
               ];
+              // An app's checklist and its specs: the system's own records (portfolio-ops decision 0028, Part 1, item 3). Not
+              // protected: a PR that changes one is at least risk:checked, so the check confirms the record matches what the PR
+              // built. Never risk:low or risk:agent, although TEST_PATH reads `specs/` as a test folder and DOC_PATH `docs/` as docs.
+              const RECORD_PATHS = [/^specs\//, /^docs\/features\.json$/];
               // Files named as tests: a test runner finds them by their name.
               const TEST_FILE_NAME = [
                 /\.(test|spec)\.[cm]?[jt]sx?$/, /(^|\/)test_[^/]*\.py$/, /_test\.(py|go|rs|exs?)$/, /_spec\.rb$/,
@@ -85,7 +89,10 @@ jobs:
               const ACTIONS_BOT = 'github-actions[bot]';
 
               const isProtected = (f) => PROTECTED.some((r) => r.test(f));
-              const isTest = (f) => TEST_PATH.some((r) => r.test(f));
+              const isRecord = (f) => RECORD_PATHS.some((r) => r.test(f));
+              const recordWhy = (f) => `checklist or spec file ${f}`;
+              // Markdown under the top-level `specs/` is a spec: prose, never a test, so its lines are not counted as tests.
+              const isTest = (f) => TEST_PATH.some((r) => r.test(f)) && !/^specs\/.*\.md$/.test(f);
               const isDoc = (f) => DOC_PATH.some((r) => r.test(f));
               const isDependencyFile = (f) => DEPENDENCY_FILES.some((r) => r.test(f));
               const isPackageConfig = (f) => PACKAGE_CONFIG_FILES.some((r) => r.test(f));
@@ -96,6 +103,7 @@ jobs:
               function classifyFile(file) {
                 const { filename, status, patch = '' } = file;
                 if (isProtected(filename)) return { low: false, why: `protected path ${filename}` };
+                if (isRecord(filename)) return { low: false, why: recordWhy(filename) };
                 if (isTest(filename)) {
                   if (status === 'removed') return { low: false, why: `test file deleted: ${filename}` };
                   if (REMOVED_TEST_LINE.test(patch)) return { low: false, why: `test or assertion removed in ${filename}` };
@@ -264,9 +272,9 @@ jobs:
               // Agent-safe tier (portfolio-ops decision 0005). Opt-in per repo through
               // `.ops.yml` on the default branch (a protected path, so agents can't change
               // it in a PR). A PR qualifies only if it is an agent PR for a linked, queued,
-              // non-pivotal issue, touches no protected, dependency, sensitive or pivotal
-              // path, doesn't lower the number of tests or assertions or skip a test, and
-              // stays under the size cap.
+              // non-pivotal issue, touches no protected, dependency, checklist or spec,
+              // sensitive or pivotal path, doesn't lower the number of tests or assertions
+              // or skip a test, and stays under the size cap.
               // Only the keys below are read, so a tiny parser is enough (no YAML library).
               function parseOpsPolicy(text) {
                 // Allowlist parser: every line must be blank, a comment, a plain top-level
@@ -516,6 +524,7 @@ jobs:
                   // A rename touches two paths: both must be allowed.
                   for (const name of pathsOf(f)) {
                     if ((isDependencyFile(name) || isPackageConfig(name)) && !scriptsOnlyFor(f, name, manifestContents)) add('dependency', `dependency or package-manager file ${name}`);
+                    if (isRecord(name)) add('record', recordWhy(name));
                     if (matchesAny(name, policy.sensitive)) add('sensitive', `sensitive path ${name}`);
                     if (matchesAny(name, policy.pivotal)) add('pivotal', `pivotal path ${name}`);
                   }
@@ -547,9 +556,10 @@ jobs:
 
               // Checked tier (issue #21). An ALLOWLIST of the agentSafe reason codes that may
               // put a PR in risk:checked: over agent_max_lines, a sensitive_paths file, a
-              // deleted file, a removed or skipped test. Any other code, including one added
-              // to agentSafe later, keeps the PR at risk:normal.
-              const CHECKABLE_REASONS = new Set(['size', 'sensitive', 'deleted', 'tests']);
+              // checklist or spec file (`record`, decision 0028), a deleted file, a removed
+              // or skipped test. Any other code, including one added to agentSafe later,
+              // keeps the PR at risk:normal.
+              const CHECKABLE_REASONS = new Set(['size', 'sensitive', 'record', 'deleted', 'tests']);
               // `pivotal` is never accepted: a pivotal_paths file carries the fixed list (decision 0026; issue #43).
               function checkedTier(safe, policy) {
                 return policy?.agentSafe === true && policy.checkedTier === true && !safe.ok
@@ -706,21 +716,23 @@ jobs:
                 }
                 // `.ops.yml` lists (issue #26), checked on both paths of a rename. A
                 // pivotal_paths file is risk:normal whatever its type, and whatever
-                // pivotal_spec_check says (decision 0026; issue #43); a sensitive_paths file
-                // is never risk:low and falls to risk:checked or risk:normal below.
+                // pivotal_spec_check says (decision 0026; issue #43); a sensitive_paths file,
+                // and a checklist or spec file (decision 0028), is never risk:low and falls to
+                // risk:checked or risk:normal below.
                 const names = files.flatMap(pathsOf);
                 const pivotal = names.filter((n) => matchesAny(n, policy?.pivotal || [])).map((n) => `pivotal path ${n}`);
                 if (pivotal.length) return { risk: 'normal', reasons: pivotal, agentWhy: pivotal[0] };
                 const sensitive = names.filter((n) => matchesAny(n, policy?.sensitive || [])).map((n) => `sensitive path ${n}`);
+                const records = names.filter(isRecord).map(recordWhy);
                 if (labels.includes('type:dead-code')) {
                   const onlyDeletes = files.every((f) => f.status !== 'removed' && f.additions === 0);
                   if (!onlyDeletes) return { risk: 'normal', reasons: ['dead-code PR adds lines or deletes whole files'], agentWhy: 'dead-code PR adds lines or deletes whole files' };
-                  if (!sensitive.length && !pivotal.length) return { risk: 'low', reasons: ['dead-code removal: deletions only, no files removed'], agentWhy: null };
+                  if (!sensitive.length && !pivotal.length && !records.length) return { risk: 'low', reasons: ['dead-code removal: deletions only, no files removed'], agentWhy: null };
                 }
                 // A renamed file is low risk only if its old path would be too (src/x.ts → docs/x.md is not docs).
                 const results = files.flatMap((f) => (pathsOf(f).length > 1 ? [classifyFile(f), classifyFile({ ...f, filename: f.previous_filename })] : [classifyFile(f)]));
                 const blockers = results.filter((r) => !r.low).map((r) => r.why);
-                if (!blockers.length && !sensitive.length && !pivotal.length) return { risk: 'low', reasons: [...new Set(results.map((r) => r.why))], agentWhy: null };
+                if (!blockers.length && !sensitive.length && !pivotal.length && !records.length) return { risk: 'low', reasons: [...new Set(results.map((r) => r.why))], agentWhy: null };
                 const safe = agentSafe({ headRef, files, policy, issue, manifestContents });
                 if (safe.ok) return { risk: 'agent', reasons: [safe.why], agentWhy: null };
                 // risk:checked: reasons are the rules that put it there, all from the allowlist.

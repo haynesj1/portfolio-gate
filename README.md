@@ -7,9 +7,9 @@ A merge gate for repositories where AI coding agents open pull requests. It sets
 
 | Tier (label) | What puts a PR there | What passes it, once reviewed |
 |---|---|---|
-| `risk:low` | docs, added tests, Dependabot patch bumps, deletion-only dead-code removal, approved copies of shared files; never a PR that touches a `pivotal_paths` or `sensitive_paths` file (see below) | nothing more |
+| `risk:low` | docs, added tests, Dependabot patch bumps, deletion-only dead-code removal, approved copies of shared files; never a PR that touches a `pivotal_paths` or `sensitive_paths` file, or a checklist or spec file (see below) | nothing more |
 | `risk:agent` | an agent PR that meets every agent-safe rule (opt-in per repo, see below) | nothing more |
-| `risk:checked` | an agent PR kept out of `risk:agent` **only** by its size, a `sensitive_paths` file, a deleted file, or a removed or skipped test (see below) | a `check-verdict` of `pass` for the head commit, or `human-approved` on it |
+| `risk:checked` | an agent PR kept out of `risk:agent` **only** by its size, a `sensitive_paths` file, a checklist or spec file, a deleted file, or a removed or skipped test (see below) | a `check-verdict` of `pass` for the head commit, or `human-approved` on it |
 | `risk:normal` | everything else, including any PR that touches a `pivotal_paths` file (the short list), and any PR whose linked issue is marked as an item of the fixed list (see below) | the owner's `human-approved` label on this exact commit |
 
 The `.ops.yml` lists (on the default branch) apply before `risk:low` is decided, on both the old and new path of a rename. A PR that changes any `pivotal_paths` file is `risk:normal` whatever the file type, with the reason `pivotal path <name>`. A PR that changes any `sensitive_paths` file is never `risk:low`: it is `risk:checked` or `risk:normal` by the rules below. With no `.ops.yml`, or empty lists, nothing changes. Two cases are decided before the lists are read and are unchanged: approved copies (their content is approved by hash, and every listed copy is a protected path anyway) and Dependabot patch bumps of manifests.
@@ -34,6 +34,14 @@ Limits, not verified without a live run:
 - **Labels set when an issue is created.** The gate assumes GitHub records a `labeled` event for them. If it does not, and the label is later removed, the mark is missed.
 - **Transferred issues.** If the linked number now redirects or errors, the read fails and the PR is marked. If GitHub returns the issue from its new repository, the mark is judged on that issue, and its history from before the transfer may be missing.
 
+## Checklist and spec files go to the check (portfolio-ops decision 0028)
+
+An app's checklist (`docs/features.json`) and its specs (any file under the top-level `specs/` folder) are the system's own records, so decision 0028 (Part 1, item 3) takes them off the protected paths. The protected paths are now `.github/`, `AGENTS.md`, `CLAUDE.md`, `.ops.yml`, `.claude/`, `docs/vision.md` and `docs/decisions/`; a PR that touches one is `risk:normal`, as before.
+
+A PR that changes a checklist or spec file (added, modified, removed, or either path of a rename) is never `risk:low` or `risk:agent`, although `specs/` reads as a test folder and `docs/` as docs, and a dead-code label does not make it `risk:low` either. It goes where a `sensitive_paths` file goes: an agent PR is `risk:checked` with the reason `checklist or spec file <path>` (reason code `record` in `CHECKABLE_REASONS`), so the check reads the change and confirms that the checklist or spec matches what the PR built. Every other rule of the checked tier still holds, so the PR is `risk:normal` when it also touches a protected path, a `pivotal_paths` file or a dependency file, when its linked issue is marked as an item of the fixed list (`pivotal`, or a `Fixed list:` line), when it is not an agent PR, or where `.ops.yml` has no `agent_safe: true` or says `checked_tier: false`.
+
+A spec is prose, so Markdown under the top-level `specs/` folder is not read as a test file: its lines are not counted as tests, assertions or skips, and deleting a spec is a deleted file. A `specs/` folder anywhere else is still a test folder, and other files under `specs/` keep the test rules.
+
 ## Answered findings wait for `human-approved`
 
 Codex reports `has_unresolved_findings: true` until a person resolves each of its threads, even when every finding was fixed and answered. The gate therefore has a review state `answered`, used in place of a block only when all of these hold:
@@ -50,6 +58,7 @@ Most of the owner's approvals are on agent PRs that only need someone to confirm
 
 - it changes more than `agent_max_lines` lines;
 - it touches a `sensitive_paths` file;
+- it touches a checklist or spec file (`docs/features.json`, or a file under `specs/`; decision 0028, above);
 - it deletes a file;
 - it removes or skips a test (the test count falls, a test file is deleted or moved out of test discovery, or a skip is added).
 
@@ -86,7 +95,7 @@ Off unless `.ops.yml` on the default branch says `pivotal_spec_check: true` (por
 - the gate reads that file at the head of the **default branch**, never from the PR, and only when the PR changes a `pivotal_paths` file;
 - it is approved when the first `Status:` in the file is followed by the word `approved`. Missing, unreadable, draft or unnamed: not approved.
 
-Then the PR is `risk:checked` with the reason `pivotal path <name>`, and the check of its head commit decides it as for any other checked PR; the owner's `human-approved` still passes it. It is never `risk:low` or `risk:agent`. Every other rule holds as before: the branch and issue rules (open, queued, not labelled `pivotal`), protected paths (so a PR cannot approve its own spec: `specs/` is protected), dependency files, the bot review, and `checked_tier: false`. With the key absent or `false`, or with no approved spec, the PR is `risk:normal` exactly as before. A value other than `true` or `false` is unreadable and switches the agent-safe and checked tiers off.
+Then the PR is `risk:checked` with the reason `pivotal path <name>`, and the check of its head commit decides it as for any other checked PR; the owner's `human-approved` still passes it. It is never `risk:low` or `risk:agent`. Every other rule holds as before: the branch and issue rules (open, queued, not labelled `pivotal`), protected paths (so a PR could not approve its own spec: `specs/` was protected until decision 0028), dependency files, the bot review, and `checked_tier: false`. With the key absent or `false`, or with no approved spec, the PR is `risk:normal` exactly as before. A value other than `true` or `false` is unreadable and switches the agent-safe and checked tiers off.
 
 What it relies on: agents act with the owner's identity and can edit an issue's body, so an agent can point an issue at any approved spec. The gate proves only that the named spec is approved; whether the change is what that spec describes is the check session's judgement, with the audit of each checked merge behind it (below). **To turn it off:** remove the line or set `pivotal_spec_check: false`; the push of `.ops.yml` re-evaluates every open PR at once.
 
@@ -115,13 +124,13 @@ Because agents act as the owner, a forged verdict is possible. It can only reduc
 Off unless the repo's `.ops.yml` **on the default branch** says `agent_safe: true` (the gate never reads the PR's copy, and `.ops.yml` is a protected path). A PR is agent-safe only if all of these hold:
 
 - its branch is `claude/…` or `codex/…`, and it implements a linked issue (`claude/<n>`, `codex/<n>`, or `Closes #n`) that is open, queued (`ready` or `in-progress`) and **not** marked as an item of the fixed list (labelled `pivotal` now or since the cut-over, a `Fixed list:` line, or unreadable; see above);
-- it touches no protected path, no dependency manifest, nothing under `sensitive_paths` or `pivotal_paths` from `.ops.yml`, and deletes no file (a rename is checked on both its old and new path).
+- it touches no protected path, no dependency manifest, no checklist or spec file, nothing under `sensitive_paths` or `pivotal_paths` from `.ops.yml`, and deletes no file (a rename is checked on both its old and new path).
   A changed `package.json` (at the root or in a folder) is not a dependency manifest here only when the gate read it at the head commit and at the merge base and both texts show that nothing changed but `scripts` entries: no other key, no script npm runs on install (`preinstall`, `install`, `postinstall`, `prepublish`, `preprepare`, `prepare`, `postprepare`, `dependencies`) or that such a script reaches (named in it as a whole word, transitively, with npm's `pre`/`post` scripts; a wildcard, variable or substitution in a reached script makes every script reached), and no added or changed script that installs or downloads something, itself or through any script it runs (named in it, an npm alias such as `npm t`, or a `pre`/`post` script, transitively). Any package-manager, installer or downloader word (`npm`, `yarn`, `pnpm`, `bun`, `pip`, `curl`, `install`, …; `MANAGER_WORDS` in `gate/gate.js`) counts as installing, except a strict run of a script in the same file (`npm run <script>`, `npm test`, `yarn <script>` and the like, with no flags); a variable, a script wildcard, or a run in another folder or package (`--prefix`, `-w`, `cd`, …) in what it runs keeps it a dependency change. A failed read, a file it cannot parse, a rename, an added or removed file, or a missing patch keeps it a dependency change (issue #34, decision 0023 answer 5a). Lock files and package-manager config are always dependency changes;
-- the number of tests or assertions does not fall, and no test is skipped. Test-declaring and asserting lines are counted separately, removed against added, across the whole PR, so an edited, renamed or moved test is fine; a deleted test file, or one moved out of test discovery, still fails. Added lines count in full only in files a runner finds by name (such as `*.test.ts`, `test_*.py`, `*_test.go`), and not when they are comments; in any other file they can only offset removed lines of that same file. Lines in Markdown files outside test folders are not counted at all (a repo that runs tests from Markdown, such as doctests, should not rely on this tier for Markdown changes);
+- the number of tests or assertions does not fall, and no test is skipped. Test-declaring and asserting lines are counted separately, removed against added, across the whole PR, so an edited, renamed or moved test is fine; a deleted test file, or one moved out of test discovery, still fails. Added lines count in full only in files a runner finds by name (such as `*.test.ts`, `test_*.py`, `*_test.go`), and not when they are comments; in any other file they can only offset removed lines of that same file. Lines in Markdown files outside test folders, specs under the top-level `specs/` folder included, are not counted at all (a repo that runs tests from Markdown, such as doctests, should not rely on this tier for Markdown changes);
 - it changes at most `agent_max_lines` lines (default 400);
 - a reviewer bot has cleared the head commit, as for every tier. CI checks are required separately by the repo's ruleset.
 
-A PR that fails only the size, `sensitive_paths`, deleted-file or test rules is `risk:checked` (see [Checked tier](#checked-tier-riskchecked)) unless `.ops.yml` says `checked_tier: false`.
+A PR that fails only the size, `sensitive_paths`, checklist or spec file, deleted-file or test rules is `risk:checked` (see [Checked tier](#checked-tier-riskchecked)) unless `.ops.yml` says `checked_tier: false`.
 
 ```yaml
 # .ops.yml (example)
