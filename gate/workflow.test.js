@@ -151,11 +151,10 @@ test('workflow: docs PR with a clean Codex review passes and is labelled risk:lo
   assert.deepEqual(h.added, ['risk:low']);
 });
 
-test('workflow: a PR touching only docs/features.json is risk:normal and waits for approval (#17)', async () => {
+test('workflow: a person\'s PR touching only docs/features.json is risk:normal, not risk:low as docs (decision 0028)', async () => {
   const h = harness({ files: [{ filename: 'docs/features.json', status: 'modified', patch: '+x', additions: 1 }], comments: [codexComment('H')] });
   await h.run();
   assert.equal(h.gate().state, 'pending');
-  assert.equal(h.gate().description, 'risk:normal: waiting for human-approved \u2014 protected path docs/features.json');
   assert.deepEqual(h.added, ['risk:normal']);
 });
 
@@ -623,6 +622,34 @@ test('workflow: checked_tier: false on the default branch keeps such PRs risk:no
     files: [...sensFiles, { filename: '.ops.yml', status: 'modified', patch: '-checked_tier: false\n+checked_tier: true', additions: 1, deletions: 1 }] });
   await self.run();
   assert.equal(self.gate().description, 'risk:normal: waiting for human-approved — protected path .ops.yml');
+});
+
+test('workflow: a checklist or spec file sends an agent PR to the check, not to the owner (decision 0028)', async () => {
+  const FJ = { filename: 'docs/features.json', status: 'modified', patch: '-  "done": false\n+  "done": true', additions: 1, deletions: 1 };
+  const SPEC = { filename: 'specs/home.md', status: 'modified', patch: '-Status: draft\n+Status: approved', additions: 1, deletions: 1 };
+  const pass = [codexComment('H'), verdict('check', 'H', 'pass')];
+  const records = (extra = {}) => checkedPr({ ops: 'agent_safe: true\n', files: [...code, FJ], labels: [], comments: pass, ...extra });
+  const h = records();
+  await h.run();
+  assert.deepEqual([h.gate().state, h.gate().description], ['success', 'risk:checked: check passed and reviewed — checklist or spec file docs/features.json']);
+  assert.deepEqual(h.added, ['risk:checked']);
+  assert.ok(h.summary.includes('in risk:checked because: checklist or spec file docs/features.json'), h.summary.join('\n'));
+  const wait = records({ files: [...code, SPEC], comments: [codexComment('H')] });
+  await wait.run();
+  assert.deepEqual([wait.gate().state, wait.gate().description], ['pending', 'risk:checked: waiting for the check of this commit — checklist or spec file specs/home.md']);
+  // still the owner's: a still-protected path, a marked issue, a person's branch
+  const WAIT = 'risk:normal: waiting for human-approved — ';
+  for (const [extra, why] of [
+    [{ files: [...code, FJ, { filename: 'AGENTS.md', status: 'modified', patch: '+x', additions: 1 }] }, 'protected path AGENTS.md'],
+    [{ issue: { number: 7, state: 'open', labels: [{ name: 'ready' }], body: 'Fixed list: L3' } }, 'fixed list L3: linked issue #7'],
+    [{ issue: { number: 7, state: 'open', labels: [{ name: 'ready' }, { name: 'pivotal' }] } }, 'fixed list: linked issue #7'],
+    [{ headRef: 'feature/x' }, 'not an agent branch'],
+  ]) {
+    const x = records(extra);
+    await x.run();
+    assert.deepEqual([x.gate().state, x.gate().description], ['pending', `${WAIT}${why}`], why);
+    assert.deepEqual(x.added, ['risk:normal'], why);
+  }
 });
 
 test('workflow: a none-stand ruling lets an answered checked PR proceed to its check (#21)', async () => {

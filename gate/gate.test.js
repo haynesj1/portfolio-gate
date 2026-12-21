@@ -19,8 +19,14 @@ test('docs-only and test-only additions are low risk', () => {
 });
 
 test('protected paths, code, removed or skipped tests are normal risk', () => {
-  for (const p of ['.github/workflows/ci.yml', 'AGENTS.md', 'CLAUDE.md', '.ops.yml', 'docs/vision.md', 'docs/features.json', 'docs/decisions/0001-x.md', 'specs/reveal.md']) {
+  for (const p of ['.github/workflows/ci.yml', 'AGENTS.md', 'CLAUDE.md', '.ops.yml', '.claude/settings.json', 'docs/vision.md', 'docs/decisions/0001-x.md']) {
     assert.equal(g.classify({ ...base, files: [f(p)] }).risk, 'normal', p);
+    assert.equal(g.classifyFile(f(p)).why, `protected path ${p}`, p);
+  }
+  // checklist and spec files are no longer protected (decision 0028), but are never low on their own either
+  for (const p of ['docs/features.json', 'specs/reveal.md']) {
+    assert.equal(g.classify({ ...base, files: [f(p)] }).risk, 'normal', p);
+    assert.deepEqual(g.classifyFile(f(p)), { low: false, why: `checklist or spec file ${p}` }, p);
   }
   assert.equal(g.classify({ ...base, files: [f('src/app.ts'), f('README.md')] }).risk, 'normal');
   assert.equal(g.classify({ ...base, files: [f('tests/test_a.py', '-    assert x == 1')] }).risk, 'normal');
@@ -236,26 +242,93 @@ test('renames are judged on both the old and the new path (Codex P1)', () => {
   assert.equal(g.classify({ ...base, files: [ren('docs/a.md', 'docs/b.md')] }).risk, 'low');
 });
 
-test('docs/features.json is protected: added, modified, removed, renamed, or alongside an agent-safe change (#17)', () => {
+test('docs/features.json goes to the check (decision 0028): added, modified, removed, renamed, or alongside an agent-safe change', () => {
   const FJ = 'docs/features.json';
+  const WHY = `checklist or spec file ${FJ}`;
   const ren = (from, to) => f(to, '+x', { status: 'renamed', previous_filename: from });
   for (const status of ['added', 'modified', 'removed']) {
+    // a person's PR, or a repo without agent_safe: risk:normal, never risk:low as docs
     const r = g.classify({ ...base, files: [f(FJ, '+x', { status })] });
     assert.equal(r.risk, 'normal', status);
-    assert.deepEqual(r.reasons, [`protected path ${FJ}`], status);
+    assert.ok(r.reasons.includes(WHY), status);
+    // an agent PR: risk:checked, naming the file
+    const c = g.classify({ ...agentPr, files: [f(FJ, '+x', { status })] });
+    assert.equal(c.risk, 'checked', status);
+    assert.equal(c.agentWhy, WHY, status);
+    assert.deepEqual(c.reasons, status === 'removed' ? [WHY, `file deleted: ${FJ}`] : [WHY], status);
   }
-  assert.equal(g.classify({ ...base, files: [ren('docs/checklist.json', FJ)] }).risk, 'normal');
-  assert.equal(g.classify({ ...base, files: [ren(FJ, 'docs/old-features.json')] }).risk, 'normal');
-  assert.equal(g.classify({ ...base, files: [ren(FJ, 'docs/old-features.json')] }).reasons[0], `protected path ${FJ}`);
+  for (const r of [ren('docs/checklist.json', FJ), ren(FJ, 'docs/old-features.json')]) {
+    assert.equal(g.classify({ ...base, files: [r] }).risk, 'normal');
+    assert.deepEqual(g.classify({ ...agentPr, files: [r] }), { risk: 'checked', reasons: [WHY], agentWhy: WHY });
+  }
   // an agent PR that is otherwise risk:agent
-  assert.equal(g.classify({ ...agentPr, files: [...agentPr.files, f(FJ)] }).risk, 'normal');
-  assert.equal(descOf({ files: [...agentPr.files, f(FJ)] }), `${WAIT} — protected path ${FJ}`);
+  assert.deepEqual(g.classify({ ...agentPr, files: [...agentPr.files, f(FJ)] }), { risk: 'checked', reasons: [WHY], agentWhy: WHY });
+  assert.equal(descOf({ files: [...agentPr.files, f(FJ)] }), `risk:checked: waiting for the check of this commit — ${WHY}`);
   // other files under docs/ are unchanged
   assert.equal(g.classify({ ...base, files: [f('docs/guide.md'), f('docs/data.json')] }).risk, 'low');
   assert.equal(g.classify({ ...base, files: [f('docs/features.json.bak')] }).risk, 'low');
   assert.equal(g.classify({ ...base, files: [f('docs/sub/features.json')] }).risk, 'low');
   assert.equal(g.classify({ ...base, files: [f('docs/guide.md', '', { status: 'removed' })] }).risk, 'normal');
   assert.equal(g.classify({ ...agentPr, files: [...agentPr.files, f('docs/guide.md')] }).risk, 'agent');
+});
+
+test('files under specs/ go to the check (decision 0028), though specs/ reads as a test folder', () => {
+  const why = (p) => `checklist or spec file ${p}`;
+  const checked = (files, reasons) => assert.deepEqual(g.classify({ ...agentPr, files }), { risk: 'checked', reasons, agentWhy: reasons[0] });
+  for (const p of ['specs/reveal.md', 'specs/sub/flow.md', 'specs/data.json', 'specs/reveal.test.ts']) {
+    assert.equal(g.classify({ ...base, files: [f(p)] }).risk, 'normal', p);
+    checked([f(p)], [why(p)]);
+    assert.equal(offRisk({ files: [f(p)] }), 'normal', p);
+  }
+  // an added test or a Markdown file under specs/ would be risk:low as tests; here it is not
+  const added = f('specs/a.test.ts', "+it('works', () => { expect(1).toBe(1) })", { status: 'added' });
+  assert.equal(g.classify({ ...base, files: [added] }).risk, 'normal');
+  assert.equal(g.classify({ ...base, files: [f('specs/reveal.md', '+More.', { status: 'added' })] }).risk, 'normal');
+  checked([added], [why('specs/a.test.ts')]);
+  // a spec's status line, alongside code
+  checked([...agentPr.files, f('specs/reveal.md', '-Status: draft\n+Status: approved', { deletions: 1 })], [why('specs/reveal.md')]);
+  // a spec is prose: lines that look like a test, an assertion or a skip are not counted as tests
+  checked([f('specs/reveal.md', '-Tap it (the pin) to open it.\n-We assert the map loads.\n+The review is pending', { deletions: 2 })], [why('specs/reveal.md')]);
+  // a deleted spec is a deleted file, not a deleted test
+  checked([f('specs/old.md', '', { status: 'removed', additions: 0 })], [why('specs/old.md'), 'file deleted: specs/old.md']);
+  // a test file under specs/ still counts its tests
+  checked([f('specs/a.test.ts', "-it('works', () => {})")], [why('specs/a.test.ts'), 'tests fell from the diff: 1 removed, 0 added']);
+  // a dead-code PR on a spec is not risk:low
+  const dead = { labels: ['type:dead-code'], files: [f('specs/reveal.md', '-old', { additions: 0 })] };
+  assert.equal(g.classify({ ...base, ...dead }).risk, 'normal');
+  assert.equal(g.classify({ ...agentPr, ...dead }).risk, 'checked');
+  // only the top-level specs/ folder: elsewhere a specs/ folder is still a test folder
+  assert.equal(g.classify({ ...base, files: [f('app/specs/x.md')] }).risk, 'low');
+  assert.equal(g.classify({ ...base, files: [f('src/specs/a.test.ts', "+it('x', () => {})")] }).risk, 'low');
+  assert.equal(g.classify({ ...base, files: [f('docs/specs.md')] }).risk, 'low');
+});
+
+test('a checklist or spec file passes on its check; with a protected path, a pivotal path or a marked issue it stays risk:normal (decision 0028)', () => {
+  const FJ = f('docs/features.json');
+  const SPEC = f('specs/reveal.md');
+  const pass = [codex('H'), checkV('H', 'pass')];
+  for (const rec of [FJ, SPEC]) {
+    const WHY = `checklist or spec file ${rec.filename}`;
+    const ok = g.decide({ ...agentPr, files: [...agentPr.files, rec], feedback: pass });
+    assert.deepEqual([ok.state, ok.risk, ok.description], ['success', 'checked', `risk:checked: check passed and reviewed — ${WHY}`]);
+    // the owner's approval still passes it without a check
+    assert.equal(g.decide({ ...agentPr, files: [rec], labels: ['human-approved'], labelEvents: [label('2026-11-06T11:00:00Z')] }).state, 'success');
+    const normal = (over, agentWhy, name) => {
+      const r = g.classify({ ...agentPr, files: [rec], ...over });
+      assert.equal(r.risk, 'normal', name);
+      if (agentWhy) assert.equal(r.agentWhy, agentWhy, name);
+      assert.equal(g.decide({ ...agentPr, files: [rec], ...over, feedback: pass }).state, 'pending', name);
+    };
+    for (const p of ['.github/workflows/ci.yml', 'AGENTS.md', 'CLAUDE.md', '.ops.yml', '.claude/settings.json', 'docs/vision.md', 'docs/decisions/0028-x.md']) {
+      normal({ files: [rec, f(p)] }, `protected path ${p}`, p);
+    }
+    normal({ files: [rec, f('src/routes/reveal/x.ts')] }, 'pivotal path src/routes/reveal/x.ts', 'pivotal_paths file');
+    normal({ issue: { ...queued, labels: ['ready', 'pivotal'] } }, 'linked issue is pivotal', 'issue labelled pivotal');
+    normal({ fixedListIssue: readIssue({ labels: ['ready', 'pivotal'] }) }, 'fixed list: linked issue #7', 'pivotal on the linked issue');
+    normal({ fixedListIssue: readIssue({ body: 'Fixed list: L3' }) }, 'fixed list L3: linked issue #7', 'Fixed list line');
+    normal({ files: [rec, f('package.json')] }, null, 'dependency file');
+    normal({ headRef: 'feature/x' }, 'not an agent branch', "a person's branch");
+  }
 });
 
 // ---- second review for Codex PRs (portfolio-ops decision 0006) ------------
@@ -1032,11 +1105,11 @@ test('#21 checked: every other agent-safe condition must still hold (each exclud
 });
 
 test('#21 checked: reasons are an allowlist, so any other or future agent-safe reason is not checked', () => {
-  assert.deepEqual([...g.CHECKABLE_REASONS].sort(), ['deleted', 'sensitive', 'size', 'tests']);
-  // every code agentSafe can give today is either one of the four or excluded
+  assert.deepEqual([...g.CHECKABLE_REASONS].sort(), ['deleted', 'record', 'sensitive', 'size', 'tests']);
+  // every code agentSafe can give today is either one of the five or excluded
   const codes = (over) => g.agentSafe({ ...agentPr, ...over }).reasons.map((r) => r.code);
-  assert.deepEqual(codes({ files: [f('src/auth/a.ts'), f('src/routes/reveal/a.ts'), f('package.json'), deleted, removedTest, big] }),
-    ['sensitive', 'pivotal', 'dependency', 'deleted', 'tests', 'size']);
+  assert.deepEqual(codes({ files: [f('src/auth/a.ts'), f('src/routes/reveal/a.ts'), f('package.json'), f('docs/features.json'), deleted, removedTest, big] }),
+    ['sensitive', 'pivotal', 'dependency', 'record', 'deleted', 'tests', 'size']);
   assert.deepEqual(codes({ headRef: 'feature/x' }), ['branch']);
   assert.deepEqual(codes({ issue: null }), ['issue']);
   assert.deepEqual(codes({ policy: null }), ['not-enabled']);
@@ -1513,7 +1586,9 @@ test('#31, ended by decision 0026 (#43): with or without the key, an approved sp
   normal({ issue: { ...withSpec(true), state: 'closed' } });
   normal({ files: [pivotalFile, f('package.json')] });
   // A protected path is decided before any of this.
-  assert.deepEqual(g.classify({ ...agentPr, policy: TRIAL, issue: withSpec(true), files: [pivotalFile, f('specs/reveal.md')] }).reasons, ['protected path specs/reveal.md']);
+  assert.deepEqual(g.classify({ ...agentPr, policy: TRIAL, issue: withSpec(true), files: [pivotalFile, f('docs/vision.md')] }).reasons, ['protected path docs/vision.md']);
+  // A spec is no longer protected (decision 0028): changed with a pivotal file, the pivotal file still holds the PR.
+  assert.deepEqual(g.classify({ ...agentPr, policy: TRIAL, issue: withSpec(true), files: [pivotalFile, f('specs/reveal.md')] }).reasons, ['pivotal path src/routes/reveal/page.svelte']);
   // Not an agent PR at all (a person's branch): the pivotal file still needs the owner.
   assert.equal(g.decide({ ...base, policy: TRIAL, issue: null, files: [pivotalFile], feedback: [codex('H'), checkV('H', 'pass')] }).description, `${WAIT} — pivotal path src/routes/reveal/page.svelte`);
 });
