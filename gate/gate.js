@@ -10,7 +10,7 @@
 
 const PROTECTED = [
   /^\.github\//, /^AGENTS\.md$/, /^CLAUDE\.md$/, /^\.ops\.yml$/, /^\.claude\//,
-  /^docs\/vision\.md$/, /^docs\/decisions\//,
+  /^docs\/vision\.(md|json)$/, /^docs\/decisions\//,
 ];
 // An app's checklist and its specs: the system's own records (portfolio-ops decision 0028, Part 1, item 3). Not
 // protected: a PR that changes one is at least risk:checked, so the check confirms the record matches what the PR

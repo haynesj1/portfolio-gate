@@ -19,7 +19,7 @@ test('docs-only and test-only additions are low risk', () => {
 });
 
 test('protected paths, code, removed or skipped tests are normal risk', () => {
-  for (const p of ['.github/workflows/ci.yml', 'AGENTS.md', 'CLAUDE.md', '.ops.yml', '.claude/settings.json', 'docs/vision.md', 'docs/decisions/0001-x.md']) {
+  for (const p of ['.github/workflows/ci.yml', 'AGENTS.md', 'CLAUDE.md', '.ops.yml', '.claude/settings.json', 'docs/vision.md', 'docs/vision.json', 'docs/decisions/0001-x.md']) {
     assert.equal(g.classify({ ...base, files: [f(p)] }).risk, 'normal', p);
     assert.equal(g.classifyFile(f(p)).why, `protected path ${p}`, p);
   }
@@ -272,6 +272,59 @@ test('docs/features.json goes to the check (decision 0028): added, modified, rem
   assert.equal(g.classify({ ...agentPr, files: [...agentPr.files, f('docs/guide.md')] }).risk, 'agent');
 });
 
+test('docs/vision.json is protected as docs/vision.md is (#50): alone, beside other files, added, modified, removed, renamed', () => {
+  const ren = (from, to) => f(to, '+x', { status: 'renamed', previous_filename: from });
+  const deleted = (p) => f(p, '-x', { status: 'removed', additions: 0, deletions: 1 });
+  for (const V of ['docs/vision.md', 'docs/vision.json']) {
+    const WHY = `protected path ${V}`;
+    const cases = {
+      added: [f(V, '+x', { status: 'added' })],
+      modified: [f(V)],
+      removed: [deleted(V)],
+      'renamed to': [ren('docs/draft.txt', V)],
+      'renamed from': [ren(V, 'docs/old-vision.txt')],
+      'beside docs': [f('docs/guide.md'), f(V)],
+      'beside the ideas and switches': [f('docs/ideas.json'), f(V), f('docs/switches.json')],
+      'beside app code': [...agentPr.files, f(V)],
+      'app code and a deleted vision': [...agentPr.files, deleted(V)],
+      'beside the checklist': [f('docs/features.json'), f(V)],
+    };
+    for (const [name, files] of Object.entries(cases)) {
+      // a person's PR, and an agent PR that every other rule would let through
+      for (const pr of [base, agentPr]) assert.deepEqual(g.classify({ ...pr, files }), { risk: 'normal', reasons: [WHY], agentWhy: WHY }, `${V} ${name}`);
+      // a clean review and a passing check do not pass it; the owner's approval does
+      const input = { ...agentPr, files, feedback: [codex('H'), checkV('H', 'pass')] };
+      assert.deepEqual([g.decide(input).state, g.decide(input).description], ['pending', `risk:normal: waiting for human-approved — ${WHY}`], `${V} ${name}`);
+      assert.equal(g.decide({ ...input, labels: ['human-approved'], labelEvents: [label('2026-11-06T11:00:00Z')] }).state, 'success', `${V} ${name}`);
+    }
+    // a dead-code label does not make it risk:low
+    assert.equal(g.classify({ ...base, labels: ['type:dead-code'], files: [f(V, '-x', { additions: 0, deletions: 1 })] }).risk, 'normal', V);
+  }
+  // from one form to the other: both paths are protected
+  assert.deepEqual(g.classify({ ...base, files: [ren('docs/vision.md', 'docs/vision.json')] }).reasons, ['protected path docs/vision.json', 'protected path docs/vision.md']);
+});
+
+test('the tier of a PR with one file under docs/ alone: only the vision is protected (#50)', () => {
+  // [path, a person's PR, an agent PR]
+  for (const [p, person, agent] of [
+    ['docs/vision.md', 'normal', 'normal'],
+    ['docs/vision.json', 'normal', 'normal'],
+    ['docs/ideas.json', 'low', 'low'],
+    ['docs/switches.json', 'low', 'low'],
+    ['docs/features.json', 'normal', 'checked'],
+    ['docs/readme.md', 'low', 'low'],
+    // near names are not the vision
+    ['docs/vision.json.bak', 'low', 'low'],
+    ['docs/vision-json', 'low', 'low'],
+    ['docs/old-vision.json', 'low', 'low'],
+    ['docs/sub/vision.json', 'low', 'low'],
+    ['vision.json', 'normal', 'agent'],
+    ['app/docs/vision.json', 'normal', 'agent'],
+  ]) {
+    assert.deepEqual([g.classify({ ...base, files: [f(p)] }).risk, g.classify({ ...agentPr, files: [f(p)] }).risk], [person, agent], p);
+  }
+});
+
 test('files under specs/ go to the check (decision 0028), though specs/ reads as a test folder', () => {
   const why = (p) => `checklist or spec file ${p}`;
   const checked = (files, reasons) => assert.deepEqual(g.classify({ ...agentPr, files }), { risk: 'checked', reasons, agentWhy: reasons[0] });
@@ -319,7 +372,7 @@ test('a checklist or spec file passes on its check; with a protected path, a piv
       if (agentWhy) assert.equal(r.agentWhy, agentWhy, name);
       assert.equal(g.decide({ ...agentPr, files: [rec], ...over, feedback: pass }).state, 'pending', name);
     };
-    for (const p of ['.github/workflows/ci.yml', 'AGENTS.md', 'CLAUDE.md', '.ops.yml', '.claude/settings.json', 'docs/vision.md', 'docs/decisions/0028-x.md']) {
+    for (const p of ['.github/workflows/ci.yml', 'AGENTS.md', 'CLAUDE.md', '.ops.yml', '.claude/settings.json', 'docs/vision.md', 'docs/vision.json', 'docs/decisions/0028-x.md']) {
       normal({ files: [rec, f(p)] }, `protected path ${p}`, p);
     }
     normal({ files: [rec, f('src/routes/reveal/x.ts')] }, 'pivotal path src/routes/reveal/x.ts', 'pivotal_paths file');

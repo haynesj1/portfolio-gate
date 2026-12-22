@@ -158,6 +158,21 @@ test('workflow: a person\'s PR touching only docs/features.json is risk:normal, 
   assert.deepEqual(h.added, ['risk:normal']);
 });
 
+test('workflow: a PR touching only docs/vision.json waits for the owner: changed, deleted, or renamed either way (#50)', async () => {
+  const V = 'docs/vision.json';
+  for (const file of [
+    { filename: V, status: 'modified', patch: '+x', additions: 1 },
+    { filename: V, status: 'removed', patch: '-x', additions: 0, deletions: 1 },
+    { filename: V, previous_filename: 'docs/draft.json', status: 'renamed', additions: 0, deletions: 0 },
+    { filename: 'docs/old.json', previous_filename: V, status: 'renamed', additions: 0, deletions: 0 },
+  ]) {
+    const h = harness({ files: [file], comments: [codexComment('H')] });
+    await h.run();
+    assert.deepEqual([h.gate().state, h.gate().description], ['pending', `risk:normal: waiting for human-approved — protected path ${V}`], file.status);
+    assert.deepEqual(h.added, ['risk:normal'], file.status);
+  }
+});
+
 test('workflow: Codex findings on the head block; running review waits', async () => {
   const blocked = harness({ comments: [codexComment('H', true)] });
   await blocked.run();
