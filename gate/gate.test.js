@@ -2662,3 +2662,125 @@ test('#52: the off switch: no stand-in counts', () => {
   assert.deepEqual(g.headReview(outPr({}, standV()), { standins: false }), { state: 'missing', out: true, stoodIn: false });
   assert.deepEqual(g.headReview(outPr({}, standV('blocking')), { standins: false }), { state: 'missing', out: true, stoodIn: false });
 });
+
+// ---- changes the owner saved in his dashboard (#54) -------------------------
+// Every key is of this run alone. The one fixed example at the end was made by portfolio-ops's own code, with a key thrown away.
+const crypto54 = require('node:crypto');
+const [SITE54, OLD54] = [0, 1].map(() => crypto54.generateKeyPairSync('ed25519'));
+const hex54 = (pair) => Buffer.from(pair.publicKey.export({ format: 'jwk' }).x, 'base64url').toString('hex');
+const KEYS54 = [hex54(SITE54)];
+const sum54 = (kind, text) => crypto54.createHash(kind).update(text).digest('hex');
+const two54 = (word) => ({ json: `{ "purpose": "${word} – café" }\n`, md: `# ${word} – café\n` });
+const print54 = (t) => `${sum54('sha256', t.json)} ${sum54('sha256', t.md)}`;
+const blob54 = (text, more) => ({ mode: 0o100644, oid: sum54('sha1', `blob ${Buffer.byteLength(text)}\0${text}`), object: { text }, ...more });
+const tree54 = (t) => ({ json: blob54(t.json), md: blob54(t.md) });
+const line54 = (from, to, at, { key = SITE54, repo = 'haynesj1/app' } = {}) => {
+  const prints = `${print54(from)} ${print54(to)}`;
+  const text = ['portfolio-ops vision edit v1', repo, at, ...prints.split(' ')].join('\n');
+  return `Dashboard signature: v1 ${at} ${prints} ${crypto54.sign(null, Buffer.from(text), key.privateKey).toString('hex')}`;
+};
+const NOW54 = Date.parse('2026-12-23T12:00:00Z'); const DAY54 = 864e5;
+const at54 = (ms) => new Date(ms).toISOString();
+// words: the vision before, and after each change in turn. more: what differs in `signed`; rest: in the PR.
+const pr54 = (words = ['A', 'B'], more = {}, rest = {}) => {
+  const v = words.map(two54);
+  return { ...base, repo: 'app', headRef: 'vision-edit/x', files: [f('docs/vision.json'), f('docs/vision.md')], signed: {
+    lines: v.slice(1).map((to, k) => line54(v[k], to, at54(NOW54 - (60 - k) * 60e3))), baseRef: 'main', defaultBranch: 'main', now: NOW54,
+    at: { tip: tree54(v[0]), fork: tree54(v[0]), head: tree54(v.at(-1)) }, ...more }, ...rest };
+};
+const PASS54 = "risk:normal: signed by Jordan's dashboard, and reviewed";
+const WAITS54 = 'risk:normal: waiting for human-approved — protected path docs/vision.json';
+const say54 = (input, keys = KEYS54) => { const d = g.decide(input, { keys }); return [d.risk, d.state, d.description]; };
+// Whatever fails: the whole answer is the one of today, but for the reason beside it.
+const asToday54 = (input, why, name, keys = KEYS54) => {
+  const { signed, ...d } = g.decide(input, { keys }); const { signed: none, ...today } = g.decide({ ...input, signed: undefined }, { keys });
+  assert.equal(none, null); assert.deepEqual(d, today, name); assert.equal(signed.ok, false, name); assert.match(signed.why, why, name);
+  return d;
+};
+
+test('#54: one change, or several one on top of the other, pass without human-approved when the PR is exactly them', () => {
+  for (const [name, input] of Object.entries({
+    'one change': pr54(), 'three changes': pr54(['A', 'B', 'C', 'D']), 'a change and its undo, then another': pr54(['A', 'B', 'A', 'C']),
+    'only docs/vision.json is different': pr54(['A', 'B'], {}, { files: [f('docs/vision.json')] }), 'a default branch with another name': pr54(['A', 'B'], { baseRef: 'master', defaultBranch: 'master' }),
+  })) assert.deepEqual(say54(input), ['normal', 'success', PASS54], name);
+  assert.deepEqual(say54(pr54(), [hex54(OLD54), ...KEYS54]), ['normal', 'success', PASS54], 'two keys, while one takes the place of the other');
+  const d = g.decide(pr54(['A', 'B', 'C']), { keys: KEYS54 }); assert.deepEqual([d.signed, d.approved], [{ ok: true, count: 2 }, false]);
+  // The lines come from the commit messages, in the order of the commits; a mention inside a line is none.
+  const [one, two] = pr54(['A', 'B', 'C']).signed.lines;
+  assert.deepEqual(g.signedLines([`Change the purpose\n\nDashboard edit: {"id":"x"}\n${one}`, 'Merge branch main', undefined, `x\n${two}\n`, `see ${one}`]), [one, two]);
+  // One that is not in the form is handed on too, so that it counts against the PR: it is never passed over.
+  assert.deepEqual(g.signedLines([`Dashboard signature: x\n${one}`]), ['Dashboard signature: x', one]);
+});
+
+test('#54: each point that must hold, broken: judged as today, and the reason is said', () => {
+  const v = ['A', 'B', 'C', 'X'].map(two54); const [A, B, C, X] = v; const t = (min) => at54(NOW54 - min * 60e3);
+  const lines = (...l) => ({ lines: l }); const good = line54(A, B, t(60)); const next = line54(B, C, t(59));
+  const files = (...list) => pr54(['A', 'B'], {}, { files: list }); const J = f('docs/vision.json'); const M = f('docs/vision.md');
+  const link = (where, k, more) => { const p = pr54(); p.signed.at[where][k] = { ...p.signed.at[where][k], ...more }; return p; };
+  const feedback = (...list) => pr54(['A', 'B'], {}, { feedback: list });
+  const ruling = (result) => ({ kind: 'comment', author: OWNER, createdAt: '2026-12-23T11:00:00Z', body: `<!-- ruling-verdict:v1 {"commit_sha":"H","result":"${result}"} -->` });
+  const cases = [
+    // 1. the default branch, and the two files changed and nothing else
+    ['another base branch', pr54(['A', 'B'], { baseRef: 'develop' }), /into the default branch/], ['a base branch nobody knows', pr54(['A', 'B'], { baseRef: undefined, defaultBranch: undefined }), /into the default branch/],
+    ['a third file', files(J, M, f('README.md')), /does more/], ['another file alone', files(f('src/app.ts')), /does more/], ['only the page', files(M), /does more/], ['no file', files(), /does more/],
+    ['the page removed', files(J, f('docs/vision.md', '', { status: 'removed' })), /does more/], ['the file added', files(f('docs/vision.json', '+x', { status: 'added' }), M), /does more/], ['a file moved there', files(f('docs/vision.json', '', { status: 'renamed', previous_filename: 'docs/draft.json' }), M), /does more/], ['only its mode changed', files(f('docs/vision.json', '', { status: 'changed' }), M), /does more/],
+    // 2. 1 to 300 lines, each in the exact form
+    ['too many', pr54(['A', 'B'], { lines: Array(301).fill(good) }), /more than 300/],
+    ...[['a line end of Windows', `${good}\r`], ['another version', good.replace(' v1 ', ' v2 ')], ['capitals', good.replace(/[0-9a-f]{128}$/, (h) => h.toUpperCase())], ['two spaces', good.replace(' v1 ', ' v1  ')], ['cut short', good.slice(0, -2)], ['more after it', `${good} x`], ['a time without its thousandths', line54(A, B, '2026-12-23T11:00:00Z')], ['a day there is not', line54(A, B, '2026-13-45T11:00:00.000Z')], ['nothing', 'Dashboard signature:']]
+      .flatMap(([name, bad]) => [[name, pr54(['A', 'B'], lines(bad)), /signature 1 is not in the dashboard's form/], [`${name}, second`, pr54(['A', 'B'], lines(good, bad)), /signature 2 is not in the dashboard's form/]]),
+    // 3. a key of the gate, and this repo
+    ['another key', pr54(['A', 'B'], lines(line54(A, B, t(60), { key: OLD54 }))), /does not hold/], ['another repo', pr54(['A', 'B'], lines(line54(A, B, t(60), { repo: 'haynesj1/other' }))), /does not hold/], ['another owner', pr54(['A', 'B'], lines(line54(A, B, t(60), { repo: 'someone/app' }))), /does not hold/], ['the run is of another repo', pr54(['A', 'B'], {}, { repo: 'other' }), /does not hold/],
+    ['another time in the line', pr54(['A', 'B'], lines(good.replace(t(60), t(50)))), /does not hold/], ['the files after it exchanged', pr54(['A', 'X'], lines(good.replace(print54(B), print54(X)))), /does not hold/], ['the second of two', pr54(['A', 'B', 'C'], lines(good, line54(B, C, t(59), { key: OLD54 }))), /signature 2 does not hold/],
+    // 4. one follows on from the other, from the default branch to the head
+    ['it starts from another vision', pr54(['A', 'C'], lines(next)), /signature 1 does not start from the vision/], ['one in the middle is missing', pr54(['A', 'X'], lines(good, line54(C, X, t(58)))), /signature 2 does not start/], ['the same one twice', pr54(['A', 'B'], lines(good, good)), /signature 2 does not start/],
+    ['the files were changed after it', pr54(['A', 'X'], lines(good)), /not what the last signature says/], ['only the page was', (() => { const p = pr54(); p.signed.at.head.md = blob54(X.md); return p; })(), /not what the last signature says/], ['a change without a signature came after it', pr54(['A', 'C'], lines(good)), /not what the last signature says/],
+    // 5. the default branch has not moved on
+    ['it changed since the PR branched off', pr54(['A', 'B'], { at: { tip: tree54(A), fork: tree54(X), head: tree54(B) } }), /has changed on the default branch/], ['the same, and the signature fits the old one', pr54(['A', 'B'], { at: { tip: tree54(X), fork: tree54(A), head: tree54(B) } }), /has changed on the default branch/],
+    // 6. ordinary files, read whole, at all three commits
+    ...['tip', 'fork', 'head'].flatMap((where) => ['json', 'md'].flatMap((k) => [['a link', { mode: 0o120000 }], ['a program', { mode: 0o100755 }], ['another id', { oid: '0'.repeat(40) }], ['a text that was cut off', { object: { text: two54('B')[k].slice(0, -3) } }], ['no text', { object: { text: null } }], ['a folder', { object: {} }], ['a submodule', { object: null }]].map(([name, more]) => [`${name}, ${k} at ${where}`, link(where, k, more), /not ordinary files/]))),
+    ['one is not there', (() => { const p = pr54(); p.signed.at.tip.md = null; return p; })(), /not ordinary files/], ['a commit is not there', pr54(['A', 'B'], { at: { tip: tree54(A), fork: null, head: tree54(B) } }), /not ordinary files/], ['nothing was read', pr54(['A', 'B'], { at: null }), /could not be read/],
+    // 7. the times
+    ['too old', pr54(['A', 'B'], lines(line54(A, B, at54(NOW54 - 7 * DAY54 - 1)))), /signature 1 is more than 7 days old/], ['still to come', pr54(['A', 'B'], lines(line54(A, B, at54(NOW54 + 300001)))), /still to come/], ['older than the one above it', pr54(['A', 'B', 'C'], lines(good, line54(B, C, t(61)))), /signature 2 is older/], ['no clock', pr54(['A', 'B'], { now: undefined }), /days old/],
+    // 8. the review, a ruling, a draft, the fixed list
+    ['no review yet', feedback(), /review of this commit/], ['a review of another commit', feedback(codex('G')), /review of this commit/], ['a review that runs', feedback(codex('H', false, 'running')), /review of this commit/], ['a finding', feedback(codex('H', true)), /review of this commit/], ['review:blocking', pr54(['A', 'B'], {}, { labels: ['review:blocking'] }), /review of this commit/],
+    ['a finding that the owner overruled', pr54(['A', 'B'], {}, { feedback: [codex('H', true)], labels: ['review:override'], labelEvents: [label('2026-12-23T11:00:00Z', { label: 'review:override' })] }), /review of this commit/], ['a codex/ PR without its second review', pr54(['A', 'B'], {}, { headRef: 'codex/7' }), /review of this commit/],
+    ['a ruling that a finding stands', feedback(codex('H'), ruling('stands')), /finding stands/], ['a draft', pr54(['A', 'B'], {}, { draft: true }), /draft/],
+    ['an issue on the fixed list', pr54(['A', 'B'], {}, { fixedListIssue: { number: 7, read: true, labels: ['pivotal'], body: '' } }), /fixed list/], ['an issue that could not be read', pr54(['A', 'B'], {}, { fixedListIssue: { number: 7, read: false } }), /fixed list/],
+  ];
+  for (const [name, input, why] of cases) { const d = asToday54(input, why, name); if (input.files.length) assert.notEqual(d.state, 'success', name); }
+  // Those that only the signature decides wait with the very words of today, and what is just inside a limit passes.
+  assert.equal(say54(cases.find(([n]) => n === 'too old')[1])[2], WAITS54);
+  for (const [name, input] of [['7 days', pr54(['A', 'B'], lines(line54(A, B, at54(NOW54 - 7 * DAY54))))], ['5 minutes ahead', pr54(['A', 'B'], lines(line54(A, B, at54(NOW54 + 300000))))], ['two in one moment', pr54(['A', 'B', 'C'], lines(good, line54(B, C, t(60))))], ['a ruling that none stands', feedback(codex('H'), ruling('none-stand'))], ['an issue without a mark', pr54(['A', 'B'], {}, { fixedListIssue: { number: 7, read: true, labels: [], body: '', pivotalEver: false } })]]) assert.equal(say54(input)[2], PASS54, name);
+});
+
+test('#54: after an undo his first signature fits again: it passes on day 1, and waits on day 8', () => {
+  const [A, B] = ['A', 'B'].map(two54); const first = line54(A, B, at54(NOW54)); const undo = line54(B, A, at54(NOW54 + 60e3));
+  const again = (now) => pr54(['A', 'B'], { lines: [first], now }); // the default branch reads A once more
+  assert.equal(say54(pr54(['B', 'A'], { lines: [undo], now: NOW54 + DAY54 }))[2], PASS54, 'the undo is a change like any other');
+  assert.equal(say54(again(NOW54 + DAY54))[2], PASS54); asToday54(again(NOW54 + 8 * DAY54), /more than 7 days old/);
+});
+
+test('#54: human-approved counts as before, and a stale one does not stop a signed PR', () => {
+  const labelled = (at, more) => pr54(['A', 'B'], more, { labels: ['human-approved'], labelEvents: [label(at)] });
+  assert.equal(say54(labelled('2026-12-23T11:00:00Z', { lines: [] }))[2], 'human-approved and reviewed'); assert.equal(say54(labelled('2026-12-23T11:00:00Z'))[2], 'human-approved and reviewed');
+  assert.equal(say54(labelled('2026-11-01T11:00:00Z'))[2], PASS54); assert.match(say54(labelled('2026-11-01T11:00:00Z', { lines: [] }))[2], /predates this commit/);
+});
+
+test('#54: the off switch: without a key no signature counts, and the files are not asked for', () => {
+  for (const k of g.EDIT_KEYS) assert.match(k, /^[0-9a-f]{64}$/, 'a public half, as the key script prints it'); assert.equal(new Set(g.EDIT_KEYS).size, g.EDIT_KEYS.length);
+  assert.equal(asToday54(pr54(), /has no key/, 'no key', []).description, WAITS54);
+  const wanted = (input, keys) => g.signedEdits({ ...input, owner: OWNER, signed: { ...input.signed, at: null } }, keys)?.unread === true;
+  assert.equal(wanted(pr54(), KEYS54), true); assert.equal(wanted(pr54(), []), false); assert.equal(wanted(pr54(['A', 'B'], { lines: [] }), KEYS54), false); assert.equal(wanted(pr54(['A', 'B'], {}, { files: [f('docs/vision.json'), f('a.js')] }), KEYS54), false);
+  // Nothing here can throw: a doubt is a no.
+  for (const keys of [['x'], [null], ['00'.repeat(31)]]) asToday54(pr54(), /could not be checked|does not hold/, 'a key that is none', keys);
+  assert.equal(g.signedEdits({ files: [] }, KEYS54), null); assert.equal(g.signedEdits({ signed: { lines: ['Dashboard signature: x'] }, files: null }, KEYS54).ok, false);
+});
+
+test('#54: the fixed example, made by portfolio-ops\'s own code: both repos mean the same text', () => {
+  const text = require('node:fs').readFileSync(require('node:path').join(__dirname, 'signed-edit-example', 'signed-edit.json'));
+  // Another number here means that this file is no longer the one in portfolio-ops (lib/fixtures/): change both, or neither.
+  assert.equal(sum54('sha256', text), 'bc461e052ec65d556d9303015ecc060cec0769fa497a99b774c0a0bbe5314b5d');
+  const x = JSON.parse(text); const tree = (t) => tree54({ json: t['docs/vision.json'], md: t['docs/vision.md'] }); const [owner, repo] = x.repo.split('/');
+  const input = { ...pr54(), owner, repo, signed: { lines: [`Dashboard signature: ${x.signature}`], baseRef: 'main', defaultBranch: 'main', now: Date.parse(x.edit.at) + 60e3, at: { tip: tree(x.before), fork: tree(x.before), head: tree(x.after) } } };
+  assert.equal(say54(input, [x.public])[2], PASS54); asToday54(input, /does not hold/, 'with another key');
+});

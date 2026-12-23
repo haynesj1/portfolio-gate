@@ -1,0 +1,54 @@
+{
+  "about": "One change of a made-up vision, signed by the code of portfolio-ops (lib/edit-signature.js) with a key that was thrown away. The same file is in portfolio-ops (lib/fixtures/) and portfolio-gate (gate/signed-edit-example/), so that both mean the same text.",
+  "public": "efaff05d88cced0a18f0d1c59531d9a3fcd5048a370b3476fbd01017d0b36612",
+  "repo": "haynesj1/portfolio-ops",
+  "edit": {
+    "app": "portfolio-ops",
+    "kind": "text",
+    "field": "why",
+    "outcome": "one",
+    "was": "The first line.\nThe second line, with a \\ and a <tag>.",
+    "now": "New words 🏠.\nOn two lines.",
+    "id": "0f3c9a7e-1b2d-4c5e-8f90-000000000001",
+    "at": "2026-12-23T09:00:00.000Z"
+  },
+  "on": {
+    "purpose": "A made-up vision, for a test – “signed” in one place, read in another.",
+    "outcomes": [
+      {
+        "id": "one",
+        "title": "Café: open in three seconds",
+        "why": "The first line.\nThe second line, with a \\ and a <tag>.",
+        "bar": {
+          "standard": "It opens at once.",
+          "reference": null,
+          "candidates": [
+            {
+              "label": "An example",
+              "url": "https://example.com/a?b=1&c=2",
+              "why": "Its calm."
+            }
+          ]
+        },
+        "user_sees": true,
+        "features": [],
+        "journeys": []
+      }
+    ],
+    "unplaced": [
+      {
+        "from": "An older text",
+        "text": "Kept as it was."
+      }
+    ]
+  },
+  "before": {
+    "docs/vision.json": "{\n  \"version\": 1,\n  \"app\": \"portfolio-ops\",\n  \"purpose\": \"A made-up vision, for a test – “signed” in one place, read in another.\",\n  \"outcomes\": [\n    {\n      \"id\": \"one\",\n      \"title\": \"Café: open in three seconds\",\n      \"why\": \"The first line.\\nThe second line, with a \\\\ and a <tag>.\",\n      \"bar\": {\n        \"standard\": \"It opens at once.\",\n        \"reference\": null,\n        \"candidates\": [\n          {\n            \"label\": \"An example\",\n            \"url\": \"https://example.com/a?b=1&c=2\",\n            \"why\": \"Its calm.\"\n          }\n        ]\n      },\n      \"user_sees\": true,\n      \"features\": [],\n      \"journeys\": []\n    }\n  ],\n  \"unplaced\": [\n    {\n      \"from\": \"An older text\",\n      \"text\": \"Kept as it was.\"\n    }\n  ]\n}\n",
+    "docs/vision.md": "# portfolio-ops: vision\n\n*Written from `docs/vision.json` by `renderVision` in portfolio-ops (`lib/vision.js`): change that file, never this one. A vision is changed only by Jordan, or at his word. Issues and pull requests are judged against it.*\n\nA made-up vision, for a test – “signed” in one place, read in another.\n\n## Outcomes\n\nIn Jordan's order. An outcome's state is not written here: it is worked out from the checklist, the issues and the proof.\n\n### 1. Café: open in three seconds\n\n`one` · a user sees this\n\n**Why it matters:** The first line. The second line, with a \\\\ and a &lt;tag>.\n\n**The standard:** It opens at once.\n\n**Reference:** not picked yet.\n\n**Candidates for the reference:**\n\n1. [An example](https://example.com/a?b=1&c=2): Its calm.\n\n**Delivered by:** no checklist item is named.\n\n**Proved by:** no journey is named.\n\n## Under no outcome\n\nText of the earlier vision that fits no outcome, word for word. It still counts.\n\n### From: An older text\n\n> Kept as it was.\n"
+  },
+  "after": {
+    "docs/vision.json": "{\n  \"version\": 1,\n  \"app\": \"portfolio-ops\",\n  \"purpose\": \"A made-up vision, for a test – “signed” in one place, read in another.\",\n  \"outcomes\": [\n    {\n      \"id\": \"one\",\n      \"title\": \"Café: open in three seconds\",\n      \"why\": \"New words 🏠.\\nOn two lines.\",\n      \"bar\": {\n        \"standard\": \"It opens at once.\",\n        \"reference\": null,\n        \"candidates\": [\n          {\n            \"label\": \"An example\",\n            \"url\": \"https://example.com/a?b=1&c=2\",\n            \"why\": \"Its calm.\"\n          }\n        ]\n      },\n      \"user_sees\": true,\n      \"features\": [],\n      \"journeys\": []\n    }\n  ],\n  \"unplaced\": [\n    {\n      \"from\": \"An older text\",\n      \"text\": \"Kept as it was.\"\n    }\n  ]\n}\n",
+    "docs/vision.md": "# portfolio-ops: vision\n\n*Written from `docs/vision.json` by `renderVision` in portfolio-ops (`lib/vision.js`): change that file, never this one. A vision is changed only by Jordan, or at his word. Issues and pull requests are judged against it.*\n\nA made-up vision, for a test – “signed” in one place, read in another.\n\n## Outcomes\n\nIn Jordan's order. An outcome's state is not written here: it is worked out from the checklist, the issues and the proof.\n\n### 1. Café: open in three seconds\n\n`one` · a user sees this\n\n**Why it matters:** New words 🏠. On two lines.\n\n**The standard:** It opens at once.\n\n**Reference:** not picked yet.\n\n**Candidates for the reference:**\n\n1. [An example](https://example.com/a?b=1&c=2): Its calm.\n\n**Delivered by:** no checklist item is named.\n\n**Proved by:** no journey is named.\n\n## Under no outcome\n\nText of the earlier vision that fits no outcome, word for word. It still counts.\n\n### From: An older text\n\n> Kept as it was.\n"
+  },
+  "signature": "v1 2026-12-23T09:00:00.000Z 4fce1ab68874c482f2d009ac76c5eb8e067ad01b80f7f59bdc982546de99c03c 36810b743138b4f4753f2c636a4269bf9de876b138e0231d2475920f5cfc6766 cd9026fb795f792c1dd6b26995a59ee25d5d272d85087e4c9bd082aa75d8cf23 fd946d56c2db969467d1efee8f80674be1fa6971dd4691cfad910f82df02757a 0d09324ac3d8a08690f11e908ca33afb66ecea9cee001e181b9838d739c6a9d468d4a53e119044f2d011759f0f64ec5cee0a3c1cb66924048d4ba69805b4a404"
+}
