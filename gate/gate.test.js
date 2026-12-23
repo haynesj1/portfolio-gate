@@ -2362,3 +2362,155 @@ test('#43: a marked PR waits for human-approved, which passes it; a check does n
   const stale = g.decide({ ...input, labels: ['human-approved'], labelEvents: [label('2026-11-06T09:00:00Z')] });
   assert.deepEqual([stale.state, stale.description], ['pending', 'risk:normal: approval predates this commit; remove and re-add human-approved — fixed list: linked issue #7']);
 });
+
+// ---- a Claude review stands in while Codex is out (#52; portfolio-ops decision 0033) -------------
+// The comments and times of portfolio-ops#683 at a0e9dbf (19 Dec 2026): first pr-gate run 18:42:42, Codex's state `failed`
+// at 18:42:46, its limit comment at 18:42:50 (never edited).
+const LIMIT_TEXT = 'You have reached your Codex usage limits for code reviews. You can see your limits in the [Codex usage dashboard](https://chatgpt.com/codex/cloud/settings/usage).\nTo continue using code reviews, you can upgrade your account or add credits to your account and enable them for code reviews in your [settings](https://chatgpt.com/settings/code-review).';
+const ARRIVED = '2026-12-19T18:42:42Z';
+const SAID = '2026-12-19T18:42:50Z';
+const REVIEWED = '2026-12-19T18:58:00Z';
+const failedState = (sha = 'H') => ({ kind: 'comment', author: CODEX_BOT, createdAt: '2026-12-19T18:38:59Z', updatedAt: '2026-12-19T18:42:46Z',
+  body: `<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {"code_review":{"commit_sha":"${sha}","has_any_findings":true,"has_unresolved_findings":true,"status":"failed"},"security_review":{"commit_sha":null,"has_any_findings":null,"has_unresolved_findings":null,"status":null}} -->` });
+const limitSaid = (at = SAID, extra = {}) => ({ kind: 'comment', author: CODEX_BOT, body: LIMIT_TEXT, createdAt: at, updatedAt: at, ...extra });
+const standV = (result = 'clear', { sha = 'H', at = REVIEWED, author = OWNER, ...o } = {}) => ({ ...marker('standin-review', sha, result, { author, at, ...o }), updatedAt: at });
+const outPr = (over = {}, ...feedback) => ({ ...agentPr, headAdoptedAt: ARRIVED, feedback: [failedState(), limitSaid(), ...feedback], ...over });
+const STOOD = 'Claude review stood in for Codex';
+const WAITS = 'Waiting for a completed review of this commit';
+const OUT = `${WAITS} — Codex says its usage limit is reached`;
+
+test('#52: a clear stand-in passes the review step while Codex says it is out, and the status says so in every tier', () => {
+  const stood = standV();
+  expectState(outPr({}, stood), 'success', `risk:agent (agent-safe) and reviewed — ${STOOD}`);
+  expectState(outPr({ files: [f('README.md')] }, stood), 'success', `risk:low and reviewed — ${STOOD}`);
+  assert.equal(g.decide(outPr({}, stood)).stoodIn, true);
+  // risk:checked still waits for its check, and passes on it
+  const checked = { files: sensitivePr.files };
+  expectState(outPr(checked, stood), 'pending', `risk:checked: waiting for the check of this commit — ${SENS}; ${STOOD}`);
+  expectState(outPr(checked, stood, checkV('H', 'fail')), 'pending', `risk:checked: check found gaps — ${SENS}; ${STOOD}`);
+  expectState(outPr(checked, stood, checkV('H', 'pass')), 'success', `risk:checked: check passed and reviewed — ${SENS}; ${STOOD}`);
+  // risk:normal still waits for the owner, and passes on his approval of this commit
+  const normal = { files: [f('.github/workflows/ci.yml')] };
+  expectState(outPr(normal, stood), 'pending', `${WAIT} — protected path .github/workflows/ci.yml; ${STOOD}`);
+  expectState(outPr({ ...normal, labels: ['human-approved'], labelEvents: [label('2026-12-19T18:00:00Z')] }, stood), 'pending', `${STALE} — protected path \u2026lows/ci.yml; ${STOOD}`);
+  expectState(outPr({ ...normal, labels: ['human-approved'], labelEvents: [label('2026-12-19T19:00:00Z')] }, stood), 'success', `human-approved and reviewed — ${STOOD}`);
+});
+
+test('#52: no stand-in, or one that is not exactly right, leaves the PR waiting', () => {
+  expectState(outPr(), 'pending', OUT);
+  const line = '<!-- standin-review-verdict:v1 {"commit_sha":"H","result":"clear"} -->';
+  for (const [why, x] of [
+    ['another commit', standV('clear', { sha: 'OLD' })],
+    ['a stranger', standV('clear', { author: 'someone' })],
+    ['written before Codex said it is out', standV('clear', { at: '2026-12-19T18:42:49Z' })],
+    ['at the same second', standV('clear', { at: SAID })],
+    ['no readable time', { ...standV(), createdAt: null, updatedAt: null }],
+    ['not on the first line', standV('clear', { body: `Review done.\n${line}` })],
+    ['quoted', standV('clear', { body: `> ${line}` })],
+    ['twice', standV('clear', { body: `${line}\n${line}` })],
+    ['its name again below', standV('clear', { body: `${line}\nstandin-review-verdict:v1` })],
+    ['text after it on the line', standV('clear', { body: `${line} ok` })],
+    ['another result', standV('pass')],
+    ['a review, not a conversation comment', { ...standV(), kind: undefined, commitId: 'H' }],
+    ['the ordinary marker from the owner account', { ...claudeVerdict('H', 'clear', OWNER), kind: 'comment', createdAt: REVIEWED, updatedAt: REVIEWED }],
+    ['a check pass', checkV('H', 'pass')],
+  ]) expectState(outPr({}, x), 'pending', OUT, why);
+  // prose after the first line is fine, and so is an edit after Codex said so
+  assert.equal(g.decide(outPr({}, standV('clear', { body: `${line}\n🤖 Agent: read the whole diff.` }))).state, 'success');
+});
+
+test('#52: a blocking stand-in blocks, the newest wins, and a tie that disagrees counts as none', () => {
+  const later = '2026-12-19T19:10:00Z';
+  expectState(outPr({}, standV('blocking')), 'failure', `${UNRESOLVED} — ${STOOD}`);
+  expectState(outPr({}, standV(), standV('blocking', { at: later })), 'failure', `${UNRESOLVED} — ${STOOD}`);
+  expectState(outPr({}, standV('blocking'), standV('clear', { at: later })), 'success', `risk:agent (agent-safe) and reviewed — ${STOOD}`);
+  expectState(outPr({}, standV('blocking'), standV()), 'pending', OUT);
+});
+
+test('#52: both of Codex\'s own signs are needed: the failed state for this commit, and the limit comment after it arrived', () => {
+  const stood = standV();
+  const none = (over, feedback, description = WAITS) => expectState(outPr({ ...over, feedback: [...feedback, stood] }), 'pending', description);
+  none({}, [failedState()]); // no limit comment
+  none({}, [limitSaid()]); // no state for any commit
+  none({}, [failedState('OLD'), limitSaid()]); // the failed state is for an earlier commit (portfolio-ops#684 after its second push)
+  none({}, [failedState(), limitSaid('2026-12-19T18:42:41Z')]); // said before this head arrived
+  none({}, [failedState(), limitSaid(ARRIVED)]);
+  none({ forcePushTimes: ['2026-12-19T18:45:00Z'] }, [failedState(), limitSaid()]); // a force push back to this commit
+  none({ headAdoptedAt: undefined }, [failedState(), limitSaid()]);
+  none({ headAdoptedAt: 'x' }, [failedState(), limitSaid()]);
+  none({}, [failedState(), limitSaid(SAID, { author: OWNER })]); // an agent's copy of the text
+  none({}, [failedState(), limitSaid(SAID, { updatedAt: '2026-12-19T18:50:00Z' })]); // a Codex comment edited into it
+  none({}, [failedState(), limitSaid(SAID, { body: `> ${LIMIT_TEXT}` })]);
+  // a comment after the force push counts again
+  assert.equal(g.decide(outPr({ forcePushTimes: ['2026-12-19T18:45:00Z'] }, limitSaid('2026-12-19T18:46:00Z'), stood)).state, 'success');
+});
+
+test('#52: Codex\'s own verdict for the head always wins, whenever it comes', () => {
+  const stood = standV();
+  const withState = (state, ...more) => outPr({ feedback: [state, limitSaid(), stood, ...more] });
+  expectState(withState(codex('H')), 'success', 'risk:agent (agent-safe) and reviewed'); // no note: Codex reviewed it
+  expectState(withState(codex('H', true)), 'failure', UNRESOLVED);
+  expectState(withState(codex('H', null, 'running')), 'pending', WAITS); // Codex is back and reading it
+  expectState(withState(failedState(), codex('H')), 'failure', UNRESOLVED); // two states that disagree are not a failed review: judged as before
+  // Codex reviewed this commit with findings and was then asked again while out: the failed state hides nothing
+  const review = { author: CODEX_BOT, body: 'Codex Review', commitId: 'H', createdAt: SAID };
+  expectState(outPr({}, stood, review), 'failure', UNRESOLVED);
+  expectState(outPr({}, stood, cFinding(1, 'H')), 'failure', UNRESOLVED);
+});
+
+test('#52: it never overrides review:blocking, another reviewer or a stands ruling', () => {
+  const stood = standV();
+  expectState(outPr({ labels: ['review:blocking'] }, stood), 'failure', UNRESOLVED);
+  expectState(outPr({}, stood, claudeVerdict('H', 'blocking')), 'failure', UNRESOLVED);
+  expectState(outPr({}, stood, claudeVerdict('H', 'later')), 'pending', OUT);
+  expectState(outPr({}, stood, { author: 'claude[bot]', body: '![P1 Badge](https://img.shields.io/badge/P1-orange) broken', commitId: 'H' }), 'failure', UNRESOLVED);
+  expectState(outPr({}, stood, rulingV('H', 'stands')), 'failure', 'Ruling for this commit: a reviewer finding stands');
+  // and claude[bot]'s own clear does not pass a head Codex failed on, as before
+  expectState(outPr({}, claudeVerdict('H')), 'pending', OUT);
+});
+
+test('#52: only claude/ branches; a codex/ PR keeps needing Codex', () => {
+  const stood = standV();
+  for (const headRef of ['codex/7', 'dependabot/npm/x', 'feature/x', 'place-images/7', 'x/claude/7', undefined]) {
+    const r = g.decide(outPr({ headRef }, stood, claudeVerdict('H', 'clear', OWNER)));
+    assert.deepEqual([r.state, r.description, r.stoodIn], ['pending', OUT, false], String(headRef));
+  }
+});
+
+test('#52: findings Codex raised on earlier commits are not the stand-in\'s to clear', () => {
+  const stood = standV(); const old = cFinding(1); const reply = cReply(1);
+  expectState(outPr({}, stood, old), 'failure', `${UNRESOLVED} — ${STOOD}`); // nobody answered it
+  expectState(outPr({}, stood, old, reply), 'failure', `${UNRESOLVED} — ${STOOD}`); // answered: blocks risk:agent, as today
+  const checked = { files: sensitivePr.files };
+  expectState(outPr(checked, stood, old, checkV('H', 'pass')), 'failure', `${UNRESOLVED} — ${STOOD}`); // not answered: no ruling can take it up
+  expectState(outPr(checked, stood, old, reply, checkV('H', 'pass')), 'pending', `risk:checked: waiting for human-approved — reviewer findings answered, not resolved — sensitive path \u2026n.ts; ${STOOD}`);
+  // a ruling settles them, as it does today, and then the check decides
+  expectState(outPr(checked, stood, old, reply, rulingV('H', 'none-stand', { at: REVIEWED }), checkV('H', 'pass')), 'success', `risk:checked: check passed; no reviewer finding stands — ${SENS}; ${STOOD}`);
+  // a finding in the body of an earlier Codex review has no thread to answer: it blocks
+  expectState(outPr({}, stood, { author: CODEX_BOT, body: '![P1 Badge](https://img.shields.io/badge/P1-orange) x', commitId: 'C1', createdAt: '2026-12-18T09:00:00Z' }), 'failure', `${UNRESOLVED} — ${STOOD}`);
+});
+
+test('#52: a failed Codex review is no finding: pending on any branch, with or without the limit comment; review:override still passes it', () => {
+  for (const headRef of ['claude/7', 'dependabot/npm/x', 'codex/7']) {
+    expectState(outPr({ headRef, feedback: [failedState()] }), 'pending', WAITS);
+    expectState(outPr({ headRef }), 'pending', OUT);
+  }
+  const over = { labels: ['review:override'], labelEvents: [label('2026-12-19T19:00:00Z', { label: 'review:override' })] };
+  expectState(outPr(over), 'success', 'risk:agent; review findings overridden by owner');
+  expectState(outPr({ ...over, labelEvents: [label('2026-12-19T18:00:00Z', { label: 'review:override' })] }), 'pending', OUT);
+  // it is only for a failed review: an ordinary missing one is still not passed by it
+  expectState({ ...agentPr, ...over, feedback: [] }, 'pending', WAITS);
+});
+
+test('#52: the note stays whole within 140 characters, before a carried approval', () => {
+  const long = 'src/some/very/long/folder/name/that/goes/on/and/on/reveal/Component.tsx';
+  const d = g.decide(outPr({ files: [f(long, '+x', { additions: 10 })], policy: g.parseOpsPolicy(`${OPS}pivotal_paths:\n  - src/some/\n`) }, standV())).description;
+  assert.ok(d.length <= 140 && d.endsWith(`Component.tsx; ${STOOD}`), d);
+});
+
+test('#52: the off switch: no stand-in counts', () => {
+  assert.equal(g.STANDIN_REVIEWS, true);
+  assert.deepEqual(g.headReview(outPr({}, standV())), { state: 'clear', out: true, stoodIn: true });
+  assert.deepEqual(g.headReview(outPr({}, standV()), { standins: false }), { state: 'missing', out: true, stoodIn: false });
+  assert.deepEqual(g.headReview(outPr({}, standV('blocking')), { standins: false }), { state: 'missing', out: true, stoodIn: false });
+});

@@ -306,7 +306,7 @@ __GATE_JS__
                 await publish(result, fresh.labels);
               }
               await core.summary.addHeading(`review-gate: ${result.state}`).addList([
-                `risk: ${result.risk} (${result.reasons.join('; ')})`, `review: ${result.review}`, `human-approved: ${result.approved}`,
+                `risk: ${result.risk} (${result.reasons.join('; ')})`, `review: ${result.review}${result.stoodIn ? ` (${gate.STANDIN_NOTE})` : result.codexOut ? ` (${gate.CODEX_OUT_NOTE})` : ''}`, `human-approved: ${result.approved}`,
                 ...(input.fixedListIssue ? [((m) => (m.marked ? m.why : `fixed list: none on linked issue #${input.fixedListIssue.number}`))(gate.fixedListMark(input.fixedListIssue))] : []),
                 ...(result.agentWhy ? [`kept out of risk:agent by: ${result.agentWhy}`] : []),
                 ...(result.risk === 'checked' ? [`in risk:checked because: ${result.reasons.join('; ')}`, `check of this commit: ${result.check || 'none yet'}`] : []),
