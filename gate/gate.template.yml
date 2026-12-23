@@ -172,6 +172,7 @@ __GATE_JS__
                 title: pr.title,
                 draft: pr.draft,
                 owner: context.repo.owner,
+                repo: context.repo.repo,
                 labels: pr.labels.map((l) => l.name),
                 files: files.map((f) => ({ filename: f.filename, previous_filename: f.previous_filename, status: f.status, patch: f.patch || '', additions: f.additions, deletions: f.deletions })),
                 commitAuthors: commits.map((c) => c.author?.login || c.commit?.author?.name || ''),
@@ -306,7 +307,7 @@ __GATE_JS__
                 await publish(result, fresh.labels);
               }
               await core.summary.addHeading(`review-gate: ${result.state}`).addList([
-                `risk: ${result.risk} (${result.reasons.join('; ')})`, `review: ${result.review}`, `human-approved: ${result.approved}`,
+                `risk: ${result.risk} (${result.reasons.join('; ')})`, `review: ${result.review}${result.stoodIn ? ` (${gate.STANDIN_NOTE})` : result.codexOut ? ` (${gate.CODEX_OUT_NOTE})` : ''}`, `human-approved: ${result.approved}`,
                 ...(input.fixedListIssue ? [((m) => (m.marked ? m.why : `fixed list: none on linked issue #${input.fixedListIssue.number}`))(gate.fixedListMark(input.fixedListIssue))] : []),
                 ...(result.agentWhy ? [`kept out of risk:agent by: ${result.agentWhy}`] : []),
                 ...(result.risk === 'checked' ? [`in risk:checked because: ${result.reasons.join('; ')}`, `check of this commit: ${result.check || 'none yet'}`] : []),

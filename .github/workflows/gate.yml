@@ -845,6 +845,18 @@ jobs:
                 return codexBlocks;
               }
 
+              // Codex could not review the head (issue #52): its own state for the head is `failed` and it raised nothing on that
+              // commit. Codex writes has_unresolved_findings: true into a failed state although it read nothing (every one of the 9
+              // limit cases on record), so the flag says nothing there. A Codex review of the head, or a line comment first made on
+              // it, means Codex did read this commit: then the state is judged as before.
+              const codexStateOf = (x) => (x.author === CODEX_BOT ? parse(CODEX_STATE, x.body)?.code_review : null);
+              function codexFailedOn({ feedback, headSha }) {
+                const states = (feedback || []).map(codexStateOf).filter((s) => s && s.commit_sha === headSha);
+                if (!headSha || !states.length || !states.every((s) => /^failed$/i.test(s.status || ''))) return false;
+                return !feedback.some((x) => x.author === CODEX_BOT && x.kind !== 'comment'
+                  && (Number.isInteger(x.id) ? x.originalCommitId === headSha : !!x.commitId && x.commitId === headSha));
+              }
+
               // feedback: comments and reviews ({ author, body, commitId? }). Review and
               // line comments carry commitId; a P0/P1 finding from a reviewer bot on the
               // head commit blocks even if a summary says otherwise. Line comments also
@@ -861,7 +873,9 @@ jobs:
                 // On a Codex PR, Claude's verdicts and findings belong to secondReview only,
                 // so overriding or clearing them can never stand in for Codex's own review.
                 const primary = codexPr ? feedback.filter((x) => x.author === CODEX_BOT) : feedback;
-                const verdicts = primary.map((x) => verdictFor(x, headSha)).filter(Boolean);
+                // A failed Codex review is no verdict: it neither blocks nor clears, and nothing else clears past it here.
+                const failed = codexFailedOn({ feedback, headSha });
+                const verdicts = primary.map((x) => (failed && codexStateOf(x)?.commit_sha === headSha ? 'pending' : verdictFor(x, headSha))).filter(Boolean);
                 const otherFindings = !codexPr && findings.length > 0;
                 if (otherFindings || verdicts.includes('blocking')) {
                   const answered = !otherFindings && onlyCodexStateBlocks(primary, headSha) && codexFindingsAnswered({ feedback, headSha, owner, coveredUntil });
@@ -908,6 +922,9 @@ jobs:
               // as `unclear`.
               const VERDICT_MARKERS = {
                 check: { name: 'check-verdict:v1', re: /<!--\s*check-verdict:v1\s*(\{[\s\S]*?\})\s*-->/, line: /^ {0,3}<!--[ \t]*check-verdict:v1[ \t]*\{[^{}]*\}[ \t]*-->[ \t]*$/, results: ['pass', 'fail', 'unclear'] },
+                // The stand-in review (headReview, below). Its name ends in `review-verdict:v1` so that the callers already in the app
+                // repos, which wake the gate for a comment containing that text, wake it for this one too. VERDICT never matches it.
+                standin: { name: 'standin-review-verdict:v1', re: /<!--\s*standin-review-verdict:v1\s*(\{[\s\S]*?\})\s*-->/, line: /^ {0,3}<!--[ \t]*standin-review-verdict:v1[ \t]*\{[^{}]*\}[ \t]*-->[ \t]*$/, results: ['clear', 'blocking'] },
                 ruling: { name: 'ruling-verdict:v1', re: /<!--\s*ruling-verdict:v1\s*(\{[\s\S]*?\})\s*-->/, line: /^ {0,3}<!--[ \t]*ruling-verdict:v1[ \t]*\{[^{}]*\}[ \t]*-->[ \t]*$/, results: ['none-stand', 'stands', 'unclear'] },
               };
               // The marker line of `spec` in a comment, or null. Positional, so no Markdown
@@ -970,6 +987,61 @@ jobs:
                 if (!Number.isFinite(at)) return false;
                 return (feedback || []).filter((x) => x.author === CODEX_BOT && (Number.isInteger(x.id) || (x.commitId === headSha && ANY_PRIORITY.test(x.body || ''))))
                   .every((x) => timeOf(x.createdAt) < at);
+              }
+
+              // A Claude review stands in while Codex is out of its allowance (portfolio-ops decision 0033; issue #52).
+              // OFF SWITCH: false here makes no stand-in review count, for every repo, from the next gate run on.
+              const STANDIN_REVIEWS = true;
+              // No stand-in counts in these repositories: the dispatcher starts none there and no audit reads their merges, so one found
+              // there was written by nobody it can name. A run that does not know its repository counts none either.
+              const NO_STANDIN_REPOS = new Set(['portfolio-gate']);
+              const standinRepo = (repo) => typeof repo === 'string' && repo !== '' && !NO_STANDIN_REPOS.has(repo.toLowerCase());
+              const CODEX_LIMIT = 'You have reached your Codex usage limits for code reviews.';
+              const STANDIN_NOTE = 'Claude review stood in for Codex';
+              const CODEX_OUT_NOTE = 'Codex says its usage limit is reached';
+
+              // When Codex said it is out, for this head (ms), or null. Both parts are Codex's own and no agent can write them: its
+              // state for exactly this commit is `failed` (codexFailedOn), and its limit comment was made after the head arrived.
+              // "Arrived" is the time approvals are held to (ownerLabelled): the first pr-gate run GitHub recorded for this PR and
+              // commit, or the latest force push. Never the commit's own date, which its author writes. The first such comment counts.
+              // An edited one never does: the owner's account, which agents use, can edit another account's comment, and the edit time
+              // is what shows it (Codex posts this comment once and does not edit it).
+              function codexOutAt({ feedback, headSha, headAdoptedAt, forcePushTimes = [] }) {
+                if (!headAdoptedAt || !codexFailedOn({ feedback, headSha })) return null;
+                const arrived = Math.max(...[headAdoptedAt, ...forcePushTimes].map(timeOf));
+                if (!Number.isFinite(arrived)) return null;
+                const said = feedback.filter((x) => x.kind === 'comment' && x.author === CODEX_BOT && String(x.body || '').startsWith(CODEX_LIMIT) && x.updatedAt === x.createdAt)
+                  .map((x) => timeOf(x.createdAt)).filter((t) => t > arrived);
+                return said.length ? Math.min(...said) : null;
+              }
+
+              // The review step: { state, out, stoodIn }. `state` is reviewState's answer, except where it is `missing`, the branch is
+              // claude/, the repository takes stand-ins, and Codex is out for this head: then the stand-in reviews of exactly this commit
+              // decide. So a Codex state that is running or completed, review:blocking and other reviewers' findings all come first.
+              // - Any `blocking` one holds until a new commit, Codex's own review of this one, or the owner's review:override, as for a
+              //   codex/ PR (secondReview): two sessions can review one commit, and a later `clear` does not answer what the other found.
+              // - Otherwise the newest one written after Codex said it is out has to be `clear`.
+              // The stand-in comes from the owner's account, like a check verdict, so an agent could write its own: see the README.
+              // Findings Codex raised on earlier commits are not the stand-in's to clear: Codex would have read them again. With threads
+              // there the state is `answered` (a ruling or the owner; decide() makes risk:low and risk:agent wait for Codex) or, when not
+              // all are answered, `blocking`. A finding that is only in the text of a Codex review or comment (a file outside the diff,
+              // say) has no thread, so nothing can answer it and no fix session would find it: the PR waits for Codex as if there were no
+              // stand-in, whatever the threads say. The owner's review:override still passes it.
+              function headReview(input, { standins = STANDIN_REVIEWS } = {}) {
+                const state = reviewState(input);
+                const at = codexOutAt(input);
+                const out = at !== null;
+                const waits = { state, out, stoodIn: false };
+                if (!standins || !out || state !== 'missing' || !/^claude\//.test(input.headRef || '') || !standinRepo(input.repo)) return waits;
+                if (input.feedback.some((x) => x.author !== CODEX_BOT && verdictFor(x, input.headSha) === 'pending')) return waits;
+                const said = verdictMarkers(input, 'standin');
+                if (said.some((v) => v.result === 'blocking')) return { state: 'blocking', out, stoodIn: true };
+                if (newestVerdict(said.filter((v) => v.at > at))?.result !== 'clear') return waits;
+                const codex = input.feedback.filter((x) => x.author === CODEX_BOT);
+                const inThreads = codex.some((x) => Number.isInteger(x.id));
+                const inText = codex.some((x) => !Number.isInteger(x.id) && ANY_PRIORITY.test(x.body || ''));
+                if (inText) return waits;
+                return { state: !inThreads ? 'clear' : codexFindingsAnswered(input) ? 'answered' : 'blocking', out, stoodIn: true };
               }
 
               // Approval: the latest `labeled` event for human-approved must be by the
@@ -1173,12 +1245,15 @@ jobs:
                 // risk:checked, the tiers where answered findings wait for human-approved.
                 const ruling = rulingVerdict(input);
                 const covers = ruling?.result === 'none-stand' && rulingCovers(input, ruling.at);
-                const raw = reviewState(covers ? { ...input, coveredUntil: ruling.at } : input);
-                // `answered` is still a block as far as review:override is concerned.
-                const overridden = (raw === 'blocking' || raw === 'answered') && reviewOverridden(input);
+                const { state: raw, out: codexOut, stoodIn } = headReview(covers ? { ...input, coveredUntil: ruling.at } : input);
+                // `answered` is still a block as far as review:override is concerned, and so is a failed Codex review (as before #52).
+                const overridden = (raw === 'blocking' || raw === 'answered' || (raw === 'missing' && codexFailedOn(input))) && reviewOverridden(input);
                 const review = overridden ? 'clear' : raw;
                 const answered = review === 'answered';
                 const waitsForOwner = risk === 'normal' || risk === 'checked';
+                // A stand-in passed the head and every earlier Codex finding is answered: in risk:low and risk:agent only Codex can say that
+                // the answers hold (no ruling, no approval), so the PR waits for it. Not a failure: there is nothing to fix.
+                const waitsForCodex = answered && stoodIn && !waitsForOwner;
                 const settled = answered && covers && waitsForOwner;
                 // An approval of this head, or one carried from an earlier head over updates from the base (S2).
                 const carried = humanApproved(input) ? null : carriedApproval(input);
@@ -1186,6 +1261,10 @@ jobs:
                 const carriedWhy = carried ? carriedNote(carried) : null;
                 const second = secondReview(input);
                 const check = risk === 'checked' ? checkVerdict(input) : null;
+                // Every status past the review step says that a Claude review stood in, so each such merge can be found and audited.
+                // The note comes first, so a carried approval's note is cut before it.
+                const stood = stoodIn ? STANDIN_NOTE : null;
+                const notes = (more) => [stood, more].filter(Boolean).join('; ') || null;
                 // The rules that put the PR in risk:checked, for the status description.
                 const checkedWhy = risk === 'checked' ? reasons.join('; ') : null;
                 // review:override (owner, same rules as approval) also overrules a blocking Claude review.
@@ -1193,17 +1272,17 @@ jobs:
                 let state; let description;
                 if (input.draft) { state = 'pending'; description = 'Draft PR'; }
                 // Answered findings never let a PR merge without the owner: for risk:low and
-                // risk:agent they block exactly as unresolved findings do.
-                else if (review === 'blocking' || (answered && !waitsForOwner)) { state = 'failure'; description = 'Reviewer has unresolved findings on this commit (or review:blocking)'; }
+                // risk:agent they block exactly as unresolved findings do (or wait for Codex, when it is out).
+                else if (review === 'blocking' || (answered && !waitsForOwner && !waitsForCodex)) { state = 'failure'; description = withReason('Reviewer has unresolved findings on this commit (or review:blocking)', null, stood); }
                 // A `stands` ruling for this commit fails it, in every tier, until a new commit.
                 else if (ruling?.result === 'stands') { state = 'failure'; description = 'Ruling for this commit: a reviewer finding stands'; }
-                else if (review === 'missing') { state = 'pending'; description = 'Waiting for a completed review of this commit'; }
+                else if (review === 'missing' || waitsForCodex) { state = 'pending'; description = withReason('Waiting for a completed review of this commit', codexOut ? CODEX_OUT_NOTE : null); }
                 else if (second === 'blocking' && !overridden2) { state = 'failure'; description = 'Claude review of this Codex PR found P0/P1 issues'; }
                 // The owner's own approval of this commit stands in for a missing Claude review.
                 // Only a direct approval of this commit, never a carried one (S2 does not extend this).
                 else if (second === 'missing' && !humanApproved(input)) { state = 'pending'; description = 'Codex PR: waiting for the Claude review of this commit'; }
-                else if (risk === 'low') { state = 'success'; description = overridden ? 'risk:low; review findings overridden by owner' : 'risk:low and reviewed'; }
-                else if (risk === 'agent') { state = 'success'; description = overridden ? 'risk:agent; review findings overridden by owner' : 'risk:agent (agent-safe) and reviewed'; }
+                else if (risk === 'low') { state = 'success'; description = withReason(overridden ? 'risk:low; review findings overridden by owner' : 'risk:low and reviewed', null, stood); }
+                else if (risk === 'agent') { state = 'success'; description = withReason(overridden ? 'risk:agent; review findings overridden by owner' : 'risk:agent (agent-safe) and reviewed', null, stood); }
                 else if (risk === 'checked') {
                   // human-approved on the head always passes, as for risk:normal. Otherwise the
                   // review must be clean (clear, overridden by the owner, or answered findings
@@ -1216,18 +1295,18 @@ jobs:
                   else if (check === 'fail') { state = 'pending'; description = C + 'check found gaps'; }
                   else if (check === 'unclear') { state = 'pending'; description = C + 'check unclear; waiting for human-approved'; }
                   else { state = 'pending'; description = C + 'waiting for the check of this commit'; }
-                  description = withReason(description, checkedWhy, note);
+                  description = withReason(description, checkedWhy, notes(note));
                 }
                 // Only risk:normal reaches here with `answered`; a settled ruling means the
                 // PR waits for human-approved on its tier alone.
-                else if (approved) { state = 'success'; description = withReason(overridden ? 'human-approved; review findings overridden by owner' : answered && !settled ? 'human-approved; reviewer findings answered, not resolved' : 'human-approved and reviewed', carried ? agentWhy : null, carriedWhy); }
-                else if (input.labels.includes('human-approved')) { state = 'pending'; description = withReason('risk:normal: approval predates this commit; remove and re-add human-approved', agentWhy); }
-                else if (answered && !settled) { state = 'pending'; description = withReason('risk:normal: waiting for human-approved — reviewer findings answered, not resolved', agentWhy); }
-                else { state = 'pending'; description = withReason('risk:normal: waiting for human-approved', agentWhy); }
-                return { risk, reasons, agentWhy, review, secondReview: second, overridden, approved, carried, check, ruling: ruling?.result ?? null, settled, state, description };
+                else if (approved) { state = 'success'; description = withReason(overridden ? 'human-approved; review findings overridden by owner' : answered && !settled ? 'human-approved; reviewer findings answered, not resolved' : 'human-approved and reviewed', carried ? agentWhy : null, notes(carriedWhy)); }
+                else if (input.labels.includes('human-approved')) { state = 'pending'; description = withReason('risk:normal: approval predates this commit; remove and re-add human-approved', agentWhy, stood); }
+                else if (answered && !settled) { state = 'pending'; description = withReason('risk:normal: waiting for human-approved — reviewer findings answered, not resolved', agentWhy, stood); }
+                else { state = 'pending'; description = withReason('risk:normal: waiting for human-approved', agentWhy, stood); }
+                return { risk, reasons, agentWhy, review, stoodIn, codexOut, secondReview: second, overridden, approved, carried, check, ruling: ruling?.result ?? null, settled, state, description };
               }
 
-              module.exports = { scriptsOnlyManifest, manifestReadPlan, specPathOf, specApproved, touchesPivotal, fixedListMark, fixedListItems, FIXED_LIST_BODY_MAX, needsLabelHistory, FIXED_LIST_LABEL, FIXED_LIST_LABEL_SINCE, labelledSinceCutOver, isFixedListLabel, checkVerdict, rulingVerdict, rulingCovers, markerLine, VERDICT_MARKERS, CHECKABLE_REASONS, approvedListError, approvedCopyPlan, approvedCopy, decodeContent, copyHash, ACTIONS_BOT, codexFindingsAnswered, secondReview, pathsOf, countTestLines, countPrTestLines, REMOVED_TEST_LINE, parseOpsPolicy, globToRegExp, linkedIssue, agentSafe, classify, classifyFile, isPatchBump, verdictFor, reviewState, humanApproved, reviewOverridden, approvalEvent, updateChain, carryCandidate, patchDiff, diffHeaders, headDiff, carriedApproval, UNREADABLE, carriedNote, decide };
+              module.exports = { scriptsOnlyManifest, manifestReadPlan, specPathOf, specApproved, touchesPivotal, fixedListMark, fixedListItems, FIXED_LIST_BODY_MAX, needsLabelHistory, FIXED_LIST_LABEL, FIXED_LIST_LABEL_SINCE, labelledSinceCutOver, isFixedListLabel, checkVerdict, rulingVerdict, rulingCovers, markerLine, VERDICT_MARKERS, CHECKABLE_REASONS, approvedListError, approvedCopyPlan, approvedCopy, decodeContent, copyHash, ACTIONS_BOT, codexFindingsAnswered, codexFailedOn, codexOutAt, headReview, STANDIN_REVIEWS, NO_STANDIN_REPOS, CODEX_LIMIT, STANDIN_NOTE, CODEX_OUT_NOTE, secondReview, pathsOf, countTestLines, countPrTestLines, REMOVED_TEST_LINE, parseOpsPolicy, globToRegExp, linkedIssue, agentSafe, classify, classifyFile, isPatchBump, verdictFor, reviewState, humanApproved, reviewOverridden, approvalEvent, updateChain, carryCandidate, patchDiff, diffHeaders, headDiff, carriedApproval, UNREADABLE, carriedNote, decide };
 
               return module.exports; })();
             // Approved copies (issue #19): embedded from gate/approved-copies.json at build time.
@@ -1372,6 +1451,7 @@ jobs:
                 title: pr.title,
                 draft: pr.draft,
                 owner: context.repo.owner,
+                repo: context.repo.repo,
                 labels: pr.labels.map((l) => l.name),
                 files: files.map((f) => ({ filename: f.filename, previous_filename: f.previous_filename, status: f.status, patch: f.patch || '', additions: f.additions, deletions: f.deletions })),
                 commitAuthors: commits.map((c) => c.author?.login || c.commit?.author?.name || ''),
@@ -1506,7 +1586,7 @@ jobs:
                 await publish(result, fresh.labels);
               }
               await core.summary.addHeading(`review-gate: ${result.state}`).addList([
-                `risk: ${result.risk} (${result.reasons.join('; ')})`, `review: ${result.review}`, `human-approved: ${result.approved}`,
+                `risk: ${result.risk} (${result.reasons.join('; ')})`, `review: ${result.review}${result.stoodIn ? ` (${gate.STANDIN_NOTE})` : result.codexOut ? ` (${gate.CODEX_OUT_NOTE})` : ''}`, `human-approved: ${result.approved}`,
                 ...(input.fixedListIssue ? [((m) => (m.marked ? m.why : `fixed list: none on linked issue #${input.fixedListIssue.number}`))(gate.fixedListMark(input.fixedListIssue))] : []),
                 ...(result.agentWhy ? [`kept out of risk:agent by: ${result.agentWhy}`] : []),
                 ...(result.risk === 'checked' ? [`in risk:checked because: ${result.reasons.join('; ')}`, `check of this commit: ${result.check || 'none yet'}`] : []),

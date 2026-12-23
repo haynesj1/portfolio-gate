@@ -2,7 +2,7 @@
 
 A merge gate for repositories where AI coding agents open pull requests. It sets one required commit status, `review-gate`, that passes only when:
 
-1. **a reviewer bot has reviewed the current head commit** with no unresolved findings from Codex, and no unresolved P0/P1 finding from any other reviewer (Codex's review summary, or a structured verdict from a Claude reviewer); for `risk:normal` and `risk:checked` PRs, Codex findings that are all answered also count once the owner approves or a ruling says none stands (see below), and
+1. **a reviewer bot has reviewed the current head commit** with no unresolved findings from Codex, and no unresolved P0/P1 finding from any other reviewer (Codex's review summary, or a structured verdict from a Claude reviewer); for `risk:normal` and `risk:checked` PRs, Codex findings that are all answered also count once the owner approves or a ruling says none stands (see below). While Codex itself says it is out of its allowance, a separate Claude session's review can stand in for it ([below](#while-codex-is-out-a-claude-review-can-stand-in)), and
 2. the PR's tier allows it:
 
 | Tier (label) | What puts a PR there | What passes it, once reviewed |
@@ -113,6 +113,34 @@ A ruling **covers** the findings only if it was written after every Codex line c
 
 The gate ignores verdicts that the owner's account writes on its own review (`review-verdict`), because agents act with that account and could write their own pass; that is unchanged. For the two markers above, and only for them, a verdict from the owner's account **is** accepted. So an agent could write a `pass` or `none-stand` for its own PR and merge a `risk:checked` PR without a real check. The gate cannot tell; the proof that each check was started independently is kept outside the gate, by an audit of each such merge. This is residual risk of the same kind the agent-safe tier already accepts (agents can also set issue labels such as `ready`). The size, path, issue and test rules that remain, the bot review of the head commit, and the audit are the controls. A repository that does not accept this sets `checked_tier: false`.
 
+## While Codex is out, a Claude review can stand in
+
+portfolio-ops decision 0033; issue #52. When Codex's allowance is used up it reviews nothing, so no agent PR could pass until it resets. On a `claude/` branch, and there only, a review by a separate Claude session passes the review step in its place when all of these hold:
+
+1. **Codex itself says it is out, for this commit.** Its own state for the head commit is `failed`, it raised nothing on that commit, and its comment that starts "You have reached your Codex usage limits for code reviews." was made after the head arrived and never edited. Codex sets the state and posts the comment within seconds of each other (all 9 cases on record), and only the state names the commit. "Arrived" is the time an approval is held to: the first pr-gate run GitHub recorded for this PR and commit, or the latest force push if that is later. A commit's own date is not used, because its author writes it.
+2. **No stand-in review of that commit says `blocking`.** One that does holds until a new commit, Codex's own review of this one, or the owner's `review:override`, whatever another stand-in says: two sessions can review one commit, and a later `clear` does not answer what the other found.
+3. **The newest stand-in review of exactly that commit says `clear`.** It is a PR conversation comment by the owner's account or `github-actions[bot]`, written after Codex's comment, and its first line is the marker, alone, under the same rules as a check verdict:
+
+```html
+<!-- standin-review-verdict:v1 {"commit_sha":"<head sha>","result":"clear"|"blocking"} -->
+```
+
+A new commit needs all of it again.
+
+What it never does:
+- **Win over Codex.** Any other state of Codex's for the head (running, or completed with or without findings) decides, whenever it comes, so a review Codex starts later takes over from the stand-in.
+- **Clear Codex's earlier findings.** Codex would have read them again. While one is not answered, the PR fails as it does today (a reply counts; the gate cannot see that a thread was resolved). When all are answered, `risk:checked` and `risk:normal` PRs go on as answered findings do (see above), and `risk:low` and `risk:agent` ones wait for Codex. A finding that is only in the text of a Codex review has no thread to answer in, so that PR waits for Codex in every tier. The owner's `review:override` on that commit ends either wait.
+- **Replace anything else.** `review:blocking` and other reviewers' findings come first, a `risk:checked` PR still needs its check, a `risk:normal` PR still needs `human-approved`, and `codex/` and other branches still need Codex.
+- **Count in portfolio-gate itself.** Nothing starts such a review there and no audit reads its merges, so one could only be a session's review of its own change (`NO_STANDIN_REPOS` in `gate/gate.js`).
+
+Every status that rests on one says `Claude review stood in for Codex`, and the job summary says it too, so each such merge can be found. While a PR waits for one, or for Codex itself, the status reads `Waiting for a completed review of this commit — Codex says its usage limit is reached`.
+
+A failed Codex review is no finding, on any branch: Codex writes `has_unresolved_findings: true` into that state although it read nothing. It reads as waiting for a review, not as blocked. The owner's `review:override` on that commit still passes it.
+
+**What an agent acting as the owner could forge.** The stand-in review: sessions post through the owner's account, so the session that wrote a change could also write its own `clear`. The gate cannot tell; the proof that a separate session was started for that commit is kept outside it, in the merge audit, as for checks. What it cannot write is Codex's comment, so it cannot use this way in while Codex is working. (Codex's five-hour limit gives the same comment as its weekly one, so the way is open then too.) The size, path, issue and test rules, the check and the owner's approval all still apply.
+
+**Off switch:** `STANDIN_REVIEWS = false` in `gate/gate.js` (then `npm run build`). No stand-in counts from the next gate run on, in every repository. The app repos' callers need no change for this: they wake the gate for any comment that contains `review-verdict:v1`, and the marker's name does.
+
 ## Codex-written PRs need a second review
 
 Codex reviews every PR, so a PR on a `codex/` branch also needs a Claude `review-verdict:v1` for its head commit (`clear` to pass; `blocking` fails unless the owner adds `review:override`; if no Claude review arrives, the owner's `human-approved` on that commit stands in for it). The portfolio-ops dispatcher starts a Claude review session for each such PR. Those sessions post through the owner's account, so on `codex/` PRs only, an owner-account verdict counts as well as one from `claude[bot]`.
@@ -205,6 +233,7 @@ The agents act with the owner's GitHub identity: they can push, comment, label a
 | The gate's own code | App repos call it only from `pull_request_target` / `issue_comment`, which run the default-branch copy, so a PR can't change the gate judging it |
 | Review verdicts | Structured, bound to the head SHA, and posted by known bot accounts |
 | Check and ruling verdicts | Structured and bound to the head SHA, but accepted from the owner's account: **not** forgery-proof; each merge they allow is audited outside the gate (see the checked tier) |
+| Stand-in reviews | Accepted from the owner's account, so **not** forgery-proof, but only while Codex's own state and comment say it is out for that commit ([above](#while-codex-is-out-a-claude-review-can-stand-in)) |
 | Approval timing | The label event must be by the owner directly (not `performed_via_github_app`) and later than the gate's first recorded run for this PR and SHA, and than any force push; or it carries over an update from the base branch ([above](#an-approval-survives-an-update-from-the-base-branch)) |
 
 Reviewers can be wrong, so the owner can overrule blocking findings for the current commit with `review:override` (same rules as approval).

@@ -24,7 +24,7 @@ const labelled = (at, extra = {}) => ({ event: 'labeled', label: { name: 'human-
 const run = (sha, at, pr = 1, path = '.github/workflows/pr-gate.yml') => ({ head_sha: sha, created_at: at, path, pull_requests: [{ number: pr }] });
 const code = [{ filename: 'src/app.ts', status: 'modified', patch: '+x', additions: 1 }];
 
-function harness({ headSha = 'H', event = 'pull_request_target', action = 'synchronize', files = code, comments = [], timeline = [], runs = [], labels = [], headRef = 'feature', ops = null, issue = null, openPrs = [], issueEvent = null, pushRef = undefined, reviewComments = [], baseSha = 'BASE', contents = {}, mergeBase = undefined, commits = [{ author: { login: OWNER } }], baseRef = 'main', baseTip = undefined, compareData = {}, rawDiffs = {}, issueEvents = [] }) {
+function harness({ headSha = 'H', event = 'pull_request_target', action = 'synchronize', files = code, comments = [], timeline = [], runs = [], labels = [], headRef = 'feature', ops = null, issue = null, openPrs = [], issueEvent = null, pushRef = undefined, repoName = 'r', reviewComments = [], baseSha = 'BASE', contents = {}, mergeBase = undefined, commits = [{ author: { login: OWNER } }], baseRef = 'main', baseTip = undefined, compareData = {}, rawDiffs = {}, issueEvents = [] }) {
   const written = []; const added = []; const removed = []; const summary = []; const seenRefs = []; const contentReads = []; const compares = []; const refReads = []; const runReads = []; const issueEventReads = [];
   const github = {
     paginate: async (fn, args) => fn(args),
@@ -83,7 +83,7 @@ function harness({ headSha = 'H', event = 'pull_request_target', action = 'synch
     },
   };
   const context = {
-    ref: pushRef, repo: { owner: OWNER, repo: 'r' }, eventName: event, serverUrl: 'https://github.com', runId: 42,
+    ref: pushRef, repo: { owner: OWNER, repo: repoName }, eventName: event, serverUrl: 'https://github.com', runId: 42,
     payload: issueEvent || { action, label: action === 'labeled' ? { name: 'human-approved' } : undefined, pull_request: { number: 1, updated_at: '2026-11-06T10:00:00Z' } },
   };
   const core = { info() {}, warning() {}, summary: { addHeading() { return this; }, addList(l) { summary.push(...l); return this; }, write: async () => {} } };
@@ -255,6 +255,9 @@ test('caller comment filter: review results evaluate, other comments are skipped
   // Claude reviewer verdicts evaluate.
   assert.equal(onComment('<!-- review-verdict:v1 {"commit_sha":"abc","result":"clear"} -->'), true);
   assert.equal(onComment('<!-- review-verdict:v1 {"commit_sha":"abc","result":"blocking"} -->'), true);
+  // A stand-in review (#52) evaluates with the callers already in the app repos: its marker's name holds review-verdict:v1.
+  assert.equal(onComment('<!-- standin-review-verdict:v1 {"commit_sha":"abc","result":"clear"} -->\n🤖 Agent'), true);
+  assert.equal(onComment('Withdrawn.', true, '<!-- standin-review-verdict:v1 {"commit_sha":"abc","result":"clear"} -->'), true);
   // Check and ruling verdicts (risk:checked tier, #21) evaluate, as does an edit that removes one.
   assert.equal(onComment('Check done.\n<!-- check-verdict:v1 {"commit_sha":"abc","result":"pass"} -->'), true);
   assert.equal(onComment('<!-- ruling-verdict:v1 {"commit_sha":"abc","result":"none-stand"} -->'), true);
@@ -1171,4 +1174,39 @@ test('workflow: marking the issue withdraws an earlier pass at once on the issue
     issue: { number: 7, state: 'open', labels: [{ name: 'ready' }, { name: 'pivotal' }], body: 'Fixed list: L6' } });
   await h.run();
   assert.deepEqual([h.gate().state, h.gate().description], ['pending', `${WAIT43}fixed list L6: linked issue #7`]);
+});
+
+test('workflow: a Claude review stands in while Codex says it is out, read from GitHub\'s own times (#52)', async () => {
+  const codexBot = { login: 'chatgpt-codex-connector[bot]' };
+  const failed = { ...codexComment('H', true, 'failed'), created_at: '2026-12-19T18:38:59Z', updated_at: '2026-12-19T18:42:46Z' };
+  const limit = (at, updated = at) => ({ user: codexBot, created_at: at, updated_at: updated, body: 'You have reached your Codex usage limits for code reviews. You can see your limits in the dashboard.' });
+  const said = limit('2026-12-19T18:42:50Z');
+  const stood = verdict('standin-review', 'H', 'clear', OWNER, '2026-12-19T18:58:00Z');
+  const pr = (comments, extra = {}) => checkedPr({ comments, runs: [run('H', '2026-12-19T18:42:42Z')], ...extra });
+  const waiting = pr([failed, said]);
+  await waiting.run();
+  assert.deepEqual([waiting.gate().state, waiting.gate().description], ['pending', 'Waiting for a completed review of this commit — Codex says its usage limit is reached']);
+  assert.ok(waiting.summary.includes('review: missing (Codex says its usage limit is reached)'));
+  const checkNext = pr([failed, said, stood], { event: 'issue_comment', action: 'created' });
+  await checkNext.run();
+  assert.deepEqual([checkNext.gate().state, checkNext.gate().description], ['pending', 'risk:checked: waiting for the check of this commit — sensitive path src/auth/login.ts; Claude review stood in for Codex']);
+  const passed = pr([failed, said, stood, verdict('check', 'H', 'pass', OWNER, '2026-12-19T19:10:00Z')]);
+  await passed.run();
+  assert.deepEqual([passed.gate().state, passed.gate().description], ['success', 'risk:checked: check passed and reviewed — sensitive path src/auth/login.ts; Claude review stood in for Codex']);
+  assert.ok(passed.summary.includes('review: clear (Claude review stood in for Codex)'));
+  // in portfolio-gate itself none counts (NO_STANDIN_REPOS): the name comes from GitHub's own context
+  const own = pr([failed, said, stood, verdict('check', 'H', 'pass', OWNER, '2026-12-19T19:10:00Z')], { repoName: 'portfolio-gate' });
+  await own.run();
+  assert.deepEqual([own.gate().state, own.gate().description], ['pending', 'Waiting for a completed review of this commit — Codex says its usage limit is reached']);
+  // the head arrived after the comment (this PR's first gate run on it), the comment was edited, or a force push came since
+  for (const [comments, extra] of [
+    [[failed, said, stood], { runs: [run('H', '2026-12-19T18:42:55Z')] }],
+    [[failed, said, stood], { runs: [run('H', '2026-12-19T18:42:42Z', 7)] }],
+    [[failed, limit('2026-12-19T18:42:50Z', '2026-12-19T18:50:00Z'), stood], {}],
+    [[failed, said, stood], { timeline: [{ event: 'head_ref_force_pushed', created_at: '2026-12-19T18:43:00Z' }] }],
+  ]) {
+    const x = pr(comments, extra);
+    await x.run();
+    assert.deepEqual([x.gate().state, x.gate().description], ['pending', 'Waiting for a completed review of this commit']);
+  }
 });
