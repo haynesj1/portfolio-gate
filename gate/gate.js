@@ -1176,6 +1176,66 @@ function carriedApproval(input) {
 // The status reason for a carried approval.
 const carriedNote = (carried) => `approved at ${carried.from.slice(0, 7)}, since then only updates from ${carried.baseRef}`;
 
+// A change of the vision that the owner saved in his dashboard (portfolio-ops decision 0030, answer a; issue #54). Its site
+// signs what the change does to the two files, once it has checked his sign-in, and the commit's message has the signature.
+// A PR that is exactly what he saved needs no human-approved: he typed and saved it himself. Only that site has the private
+// half of the key. Here are the public halves, each 64 hex digits.
+// OFF SWITCH: an empty list. Then no PR passes this way, and nothing more is read.
+const EDIT_KEYS = [];
+const VISION_FILES = ['docs/vision.json', 'docs/vision.md'];
+// v1 <time> <SHA-256 of the two files before> <and after> <Ed25519 signature>
+const SIGNED = /^Dashboard signature: v1 (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z) ([0-9a-f]{64} [0-9a-f]{64}) ([0-9a-f]{64} [0-9a-f]{64}) ([0-9a-f]{128})$/;
+const signedLines = (messages) => messages.flatMap((m) => String(m || '').split('\n')).filter((l) => l.startsWith('Dashboard signature:'));
+
+// The fingerprints of the two files at one commit (GraphQL's tree entries), or null. Only an ordinary file whose text gives
+// git's own id counts: never a link, or a text that was cut off.
+function visionPrint(files) {
+  const hash = (kind, text) => require('node:crypto').createHash(kind).update(text).digest('hex');
+  const prints = [files?.json, files?.md].map((f) => {
+    const text = f?.object?.text;
+    return f?.mode === 0o100644 && typeof text === 'string' && hash('sha1', `blob ${Buffer.byteLength(text)}\0${text}`) === f.oid ? hash('sha256', text) : null;
+  });
+  return prints.includes(null) ? null : prints.join(' ');
+}
+
+// signed: { lines, baseRef, defaultBranch, now, at }. at: the two files at the default branch's tip, where the PR branched off
+// and at the head ({ tip, fork, head }), or null when not read. owner and repo: the run's own, never the PR's.
+// -> null: no such line. { ok: true, count }: the PR is exactly what he saved. { ok: false, why }: judged as without a line;
+// `unread` when only the files are missing, which is when the workflow reads them.
+function signedEdits({ signed, files, owner, repo }, keys = EDIT_KEYS) {
+  if (!signed?.lines?.length) return null;
+  const no = (why, more) => ({ ok: false, why, ...more });
+  try {
+    const { lines, now, at: read } = signed;
+    if (!keys.length) return no('the gate has no key to check it with');
+    if (!signed.defaultBranch || signed.baseRef !== signed.defaultBranch) return no('the PR does not go into the default branch');
+    if (!files.some((f) => f.filename === VISION_FILES[0]) || !files.every((f) => VISION_FILES.includes(f.filename) && f.status === 'modified' && !f.previous_filename)) return no('the PR does more than change the text of docs/vision.json and docs/vision.md');
+    if (lines.length > 300) return no('there are more than 300 signatures');
+    const { createPublicKey, verify } = require('node:crypto');
+    const publics = keys.map((k) => createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: Buffer.from(k, 'hex').toString('base64url') }, format: 'jwk' }));
+    let first; let last; let time = -Infinity;
+    for (const [i, line] of lines.entries()) {
+      const [, at, before, after, signature] = SIGNED.exec(line) || []; const nth = `signature ${i + 1}`; const ms = timeOf(at);
+      if (!Number.isFinite(ms)) return no(`${nth} is not in the dashboard's form`);
+      if (ms < time) return no(`${nth} is older than the one before it`);
+      // After an undo the files are what they were, so an old signature fits once more. This is what ends that.
+      if (!(now - ms <= 7 * 864e5)) return no(`${nth} is more than 7 days old`);
+      if (!(ms - now <= 3e5)) return no(`${nth} is of a time still to come`);
+      if (i && before !== last) return no(`${nth} does not start from what the one before it left`);
+      const text = Buffer.from(['portfolio-ops vision edit v1', `${owner}/${repo}`, at, ...`${before} ${after}`.split(' ')].join('\n'));
+      if (!publics.some((k) => verify(null, text, k, Buffer.from(signature, 'hex')))) return no(`${nth} does not hold for this repo and a key of the gate`);
+      first ??= before; last = after; time = ms;
+    }
+    if (!read) return no('the two files could not be read', { unread: true });
+    const [tip, fork, head] = [read.tip, read.fork, read.head].map(visionPrint);
+    if (!tip || !fork || !head) return no('the two files are not ordinary files, read whole');
+    if (fork !== tip) return no('the vision has changed on the default branch since the PR branched off');
+    if (first !== tip) return no('signature 1 does not start from the vision on the default branch');
+    if (last !== head) return no('the two files are not what the last signature says');
+    return { ok: true, count: lines.length };
+  } catch { return no('it could not be checked'); }
+}
+
 // GitHub caps a status description at 140 characters. The fixed text is never
 // cut: the reason is shortened to fit, ending with an ellipsis. A long path is
 // shortened from the left so the file name survives.
@@ -1207,7 +1267,8 @@ function withReason(fixed, why, note = null) {
   return reason ? `${fixed}${sep}${reason}` : fixed;
 }
 
-function decide(input) {
+// keys: for the tests.
+function decide(input, { keys = EDIT_KEYS } = {}) {
   const { risk, reasons, agentWhy = null } = classify(input);
   // Ruling on answered findings (issue #21). A `none-stand` ruling for the head
   // that covers every Codex finding (rulingCovers) also lets findings raised on
@@ -1235,6 +1296,13 @@ function decide(input) {
   // The note comes first, so a carried approval's note is cut before it.
   const stood = stoodIn ? STANDIN_NOTE : null;
   const notes = (more) => [stood, more].filter(Boolean).join('; ') || null;
+  // Changes the owner saved in his dashboard (signedEdits) take the place of his approval, of nothing else.
+  let signed = signedEdits(input, keys);
+  if (signed?.ok) {
+    const why = input.draft ? 'the PR is a draft' : fixedListMark(input.fixedListIssue).marked ? 'the linked issue is marked for the fixed list'
+      : ruling?.result === 'stands' ? 'a reviewer finding stands' : raw !== 'clear' || !['not-needed', 'clear'].includes(second) ? 'the review of this commit is not complete and clear' : null;
+    if (why) signed = { ok: false, why };
+  }
   // The rules that put the PR in risk:checked, for the status description.
   const checkedWhy = risk === 'checked' ? reasons.join('; ') : null;
   // review:override (owner, same rules as approval) also overrules a blocking Claude review.
@@ -1270,10 +1338,11 @@ function decide(input) {
   // Only risk:normal reaches here with `answered`; a settled ruling means the
   // PR waits for human-approved on its tier alone.
   else if (approved) { state = 'success'; description = withReason(overridden ? 'human-approved; review findings overridden by owner' : answered && !settled ? 'human-approved; reviewer findings answered, not resolved' : 'human-approved and reviewed', carried ? agentWhy : null, notes(carriedWhy)); }
+  else if (signed?.ok) { state = 'success'; description = withReason("risk:normal: signed by Jordan's dashboard, and reviewed", null, stood); }
   else if (input.labels.includes('human-approved')) { state = 'pending'; description = withReason('risk:normal: approval predates this commit; remove and re-add human-approved', agentWhy, stood); }
   else if (answered && !settled) { state = 'pending'; description = withReason('risk:normal: waiting for human-approved — reviewer findings answered, not resolved', agentWhy, stood); }
   else { state = 'pending'; description = withReason('risk:normal: waiting for human-approved', agentWhy, stood); }
-  return { risk, reasons, agentWhy, review, stoodIn, codexOut, secondReview: second, overridden, approved, carried, check, ruling: ruling?.result ?? null, settled, state, description };
+  return { risk, reasons, agentWhy, review, stoodIn, codexOut, secondReview: second, overridden, approved, carried, check, ruling: ruling?.result ?? null, settled, signed, state, description };
 }
 
-module.exports = { scriptsOnlyManifest, manifestReadPlan, specPathOf, specApproved, touchesPivotal, fixedListMark, fixedListItems, FIXED_LIST_BODY_MAX, needsLabelHistory, FIXED_LIST_LABEL, FIXED_LIST_LABEL_SINCE, labelledSinceCutOver, isFixedListLabel, checkVerdict, rulingVerdict, rulingCovers, markerLine, VERDICT_MARKERS, CHECKABLE_REASONS, approvedListError, approvedCopyPlan, approvedCopy, decodeContent, copyHash, ACTIONS_BOT, codexFindingsAnswered, codexFailedOn, codexOutAt, headReview, STANDIN_REVIEWS, NO_STANDIN_REPOS, CODEX_LIMIT, STANDIN_NOTE, CODEX_OUT_NOTE, secondReview, pathsOf, countTestLines, countPrTestLines, REMOVED_TEST_LINE, parseOpsPolicy, globToRegExp, linkedIssue, agentSafe, classify, classifyFile, isPatchBump, verdictFor, reviewState, humanApproved, reviewOverridden, approvalEvent, updateChain, carryCandidate, patchDiff, diffHeaders, headDiff, carriedApproval, UNREADABLE, carriedNote, decide };
+module.exports = { scriptsOnlyManifest, manifestReadPlan, specPathOf, specApproved, touchesPivotal, fixedListMark, fixedListItems, FIXED_LIST_BODY_MAX, needsLabelHistory, FIXED_LIST_LABEL, FIXED_LIST_LABEL_SINCE, labelledSinceCutOver, isFixedListLabel, checkVerdict, rulingVerdict, rulingCovers, markerLine, VERDICT_MARKERS, CHECKABLE_REASONS, approvedListError, approvedCopyPlan, approvedCopy, decodeContent, copyHash, ACTIONS_BOT, codexFindingsAnswered, codexFailedOn, codexOutAt, headReview, STANDIN_REVIEWS, NO_STANDIN_REPOS, CODEX_LIMIT, STANDIN_NOTE, CODEX_OUT_NOTE, secondReview, pathsOf, countTestLines, countPrTestLines, REMOVED_TEST_LINE, parseOpsPolicy, globToRegExp, linkedIssue, agentSafe, classify, classifyFile, isPatchBump, verdictFor, reviewState, humanApproved, reviewOverridden, approvalEvent, updateChain, carryCandidate, patchDiff, diffHeaders, headDiff, carriedApproval, UNREADABLE, carriedNote, EDIT_KEYS, signedLines, signedEdits, decide };

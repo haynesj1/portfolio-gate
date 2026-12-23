@@ -164,6 +164,10 @@ __GATE_JS__
                   manifestContents.set(path, { head: await readAt(path, headSha), base: await readAt(path, mergeBase) });
                 }
               }
+              // Changes the owner saved in his dashboard (issue #54). The files are read last, and only when all else holds.
+              const names = files.map((f) => ({ filename: f.filename, previous_filename: f.previous_filename, status: f.status }));
+              const signed = { lines: gate.signedLines(commits.map((c) => c.commit?.message)), baseRef: pr.base?.ref, defaultBranch: pr.base?.repo?.default_branch, now: Date.now(), at: null };
+              if (gate.signedEdits({ signed, files: names, owner, repo })?.unread) signed.at = await readVision(signed.defaultBranch, headSha);
               const input = {
                 author: pr.user.login,
                 headRef: pr.head.ref,
@@ -195,8 +199,21 @@ __GATE_JS__
                 manifestContents,
                 carry,
                 fixedListIssue,
+                signed,
               };
               return input;
+            }
+            // The vision's two files for gate.signedEdits, by commit SHA in one query, with their modes. The tip is read anew
+            // each time, so the re-check after a pass sees a default branch that has moved. null when anything cannot be read.
+            async function readVision(branch, headSha) {
+              try {
+                const tip = (await github.rest.git.getRef({ owner, repo, ref: `heads/${branch}` })).data.object.sha;
+                const fork = (await github.rest.repos.compareCommitsWithBasehead({ owner, repo, basehead: `${tip}...${headSha}`, per_page: 1 })).data.merge_base_commit.sha;
+                const file = (name) => `${name}: file(path: "docs/vision.${name}") { mode oid object { ... on Blob { text } } }`;
+                const at = (name) => `${name}: object(oid: $${name}) { ... on Commit { ${file('json')} ${file('md')} } }`;
+                return (await github.graphql(`query($owner: String!, $repo: String!, $tip: GitObjectID!, $fork: GitObjectID!, $head: GitObjectID!) {
+                  repository(owner: $owner, name: $repo) { ${at('tip')} ${at('fork')} ${at('head')} } }`, { owner, repo, tip, fork, head: headSha })).repository;
+              } catch (e) { core.info(`the vision's files not readable: ${e.status || e.message}`); return null; }
             }
             // An approval survives an update from the base branch (portfolio-ops decision 0026, S2; issue #41).
             // Reads the evidence gate.carriedApproval decides on, only when human-approved is on the PR, the
@@ -308,6 +325,7 @@ __GATE_JS__
               }
               await core.summary.addHeading(`review-gate: ${result.state}`).addList([
                 `risk: ${result.risk} (${result.reasons.join('; ')})`, `review: ${result.review}${result.stoodIn ? ` (${gate.STANDIN_NOTE})` : result.codexOut ? ` (${gate.CODEX_OUT_NOTE})` : ''}`, `human-approved: ${result.approved}`,
+                ...(result.signed ? [`signed by Jordan's dashboard: ${result.signed.ok ? `yes, ${result.signed.count} saved change(s), and nothing else` : `does not count, because ${result.signed.why}`}`] : []),
                 ...(input.fixedListIssue ? [((m) => (m.marked ? m.why : `fixed list: none on linked issue #${input.fixedListIssue.number}`))(gate.fixedListMark(input.fixedListIssue))] : []),
                 ...(result.agentWhy ? [`kept out of risk:agent by: ${result.agentWhy}`] : []),
                 ...(result.risk === 'checked' ? [`in risk:checked because: ${result.reasons.join('; ')}`, `check of this commit: ${result.check || 'none yet'}`] : []),
