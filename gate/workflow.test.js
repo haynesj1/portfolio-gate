@@ -655,6 +655,11 @@ test('workflow: a checklist or spec file sends an agent PR to the check, not to 
   const wait = records({ files: [...code, SPEC], comments: [codexComment('H')] });
   await wait.run();
   assert.deepEqual([wait.gate().state, wait.gate().description], ['pending', 'risk:checked: waiting for the check of this commit — checklist or spec file specs/home.md']);
+  // a look file alone is no plain document: it waits for the check, under its own name (decision 0034)
+  const LOOK = { filename: 'docs/design/rate.md', status: 'added', patch: '+One tap answers.', additions: 1, deletions: 0 };
+  const look = records({ files: [LOOK], comments: [codexComment('H')] });
+  await look.run();
+  assert.deepEqual([look.gate().state, look.gate().description, look.added], ['pending', 'risk:checked: waiting for the check of this commit — look file docs/design/rate.md', ['risk:checked']]);
   // still the owner's: a still-protected path, a marked issue, a person's branch
   const WAIT = 'risk:normal: waiting for human-approved — ';
   for (const [extra, why] of [

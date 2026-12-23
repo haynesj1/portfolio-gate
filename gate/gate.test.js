@@ -304,7 +304,7 @@ test('docs/vision.json is protected as docs/vision.md is (#50): alone, beside ot
   assert.deepEqual(g.classify({ ...base, files: [ren('docs/vision.md', 'docs/vision.json')] }).reasons, ['protected path docs/vision.json', 'protected path docs/vision.md']);
 });
 
-test('the tier of a PR with one file under docs/ alone: only the vision is protected (#50)', () => {
+test('the tier of a PR with one file under docs/ alone: only the vision is protected (#50), and a look file is checked', () => {
   // [path, a person's PR, an agent PR]
   for (const [p, person, agent] of [
     ['docs/vision.md', 'normal', 'normal'],
@@ -313,6 +313,12 @@ test('the tier of a PR with one file under docs/ alone: only the vision is prote
     ['docs/switches.json', 'low', 'low'],
     ['docs/features.json', 'normal', 'checked'],
     ['docs/readme.md', 'low', 'low'],
+    ['docs/design/rate.md', 'normal', 'checked'],
+    ['docs/design/rate.png', 'normal', 'checked'],
+    // near names are not a look file
+    ['docs/design.md', 'low', 'low'],
+    ['docs/designs/rate.md', 'low', 'low'],
+    ['docs/old/design/rate.md', 'low', 'low'],
     // near names are not the vision
     ['docs/vision.json.bak', 'low', 'low'],
     ['docs/vision-json', 'low', 'low'],
@@ -354,6 +360,31 @@ test('files under specs/ go to the check (decision 0028), though specs/ reads as
   assert.equal(g.classify({ ...base, files: [f('app/specs/x.md')] }).risk, 'low');
   assert.equal(g.classify({ ...base, files: [f('src/specs/a.test.ts', "+it('x', () => {})")] }).risk, 'low');
   assert.equal(g.classify({ ...base, files: [f('docs/specs.md')] }).risk, 'low');
+});
+
+test('a look file, the look the owner chose in a design sitting, goes to the check and is called by its name (portfolio-ops decision 0034)', () => {
+  const LOOK = 'docs/design/rate.md'; const PIC = 'docs/design/rate.png';
+  const WHY = `look file ${LOOK}`;
+  const ren = (from, to) => f(to, '+x', { status: 'renamed', previous_filename: from });
+  const deleted = f(LOOK, '-x', { status: 'removed', additions: 0, deletions: 1 });
+  const queued = (files, over = {}) => g.classify({ ...agentPr, files, ...over });
+  for (const status of ['added', 'modified']) assert.deepEqual(queued([f(LOOK, '+x', { status })]), { risk: 'checked', reasons: [WHY], agentWhy: WHY }, status);
+  assert.deepEqual(queued([deleted]).reasons, [WHY, `file deleted: ${LOOK}`]);
+  assert.deepEqual(queued([f(LOOK), f(PIC, '')]).reasons, [WHY, `look file ${PIC}`]);
+  for (const r of [ren('docs/draft.md', LOOK), ren(LOOK, 'docs/old-look.md')]) assert.deepEqual(queued([r]).reasons, [WHY]);
+  // beside app code, beside a spec (each called by its own name), and under a dead-code label
+  assert.deepEqual(queued([...agentPr.files, f(LOOK)]), { risk: 'checked', reasons: [WHY], agentWhy: WHY });
+  assert.deepEqual(queued([f('specs/rate.md'), f(LOOK)]).reasons, ['checklist or spec file specs/rate.md', WHY]);
+  assert.equal(queued([f(LOOK, '-x', { additions: 0 })], { labels: ['type:dead-code'] }).risk, 'checked');
+  // it passes on its check, not on the review alone, and on the owner's approval
+  const state = (over) => { const r = g.decide({ ...agentPr, files: [f(LOOK)], feedback: [codex('H')], ...over }); return [r.state, r.description]; };
+  assert.deepEqual(state({}), ['pending', `risk:checked: waiting for the check of this commit — ${WHY}`]);
+  assert.deepEqual(state({ feedback: [codex('H'), checkV('H', 'pass')] }), ['success', `risk:checked: check passed and reviewed — ${WHY}`]);
+  assert.equal(state({ labels: ['human-approved'], labelEvents: [label('2026-11-06T11:00:00Z')] })[0], 'success');
+  // with no queued issue behind it, or beside the vision, it waits for the owner: a passing check is not enough
+  const pass = { feedback: [codex('H'), checkV('H', 'pass')] };
+  assert.deepEqual(state({ ...pass, issue: null }), ['pending', 'risk:normal: waiting for human-approved — no linked issue']);
+  assert.deepEqual(state({ ...pass, files: [f(LOOK), f('docs/vision.json')] }), ['pending', 'risk:normal: waiting for human-approved — protected path docs/vision.json']);
 });
 
 test('a checklist or spec file passes on its check; with a protected path, a pivotal path or a marked issue it stays risk:normal (decision 0028)', () => {
