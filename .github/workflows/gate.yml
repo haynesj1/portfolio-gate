@@ -1015,8 +1015,10 @@ jobs:
               // claude/, and Codex is out for this head: then the newest stand-in review of exactly this commit, written after Codex
               // said so, decides. So a Codex state that is running or completed, review:blocking and other reviewers' findings all come
               // first. The stand-in comes from the owner's account, like a check verdict, so an agent could write its own: see the
-              // README. Findings Codex raised on earlier commits are not the stand-in's to clear: Codex would have read them again, so
-              // with any there the state is `answered` (a ruling or the owner) or, when they are not all answered, `blocking`.
+              // README. Findings Codex raised on earlier commits are not the stand-in's to clear: Codex would have read them again. With
+              // threads there the state is `answered` (a ruling or the owner) or, when not all are answered, `blocking`. A finding that is
+              // only in the text of a Codex review or comment (a file outside the diff, say) has no thread, so nothing can answer it: it
+              // is `blocking` whatever the threads say, until Codex reviews again or the owner adds review:override.
               function headReview(input, { standins = STANDIN_REVIEWS } = {}) {
                 const state = reviewState(input);
                 const at = codexOutAt(input);
@@ -1027,8 +1029,11 @@ jobs:
                 const result = newestVerdict(verdictMarkers(input, 'standin').filter((v) => v.at > at))?.result;
                 if (result === 'blocking') return { state: 'blocking', out, stoodIn: true };
                 if (result !== 'clear') return waits;
-                const earlier = input.feedback.some((x) => x.author === CODEX_BOT && (Number.isInteger(x.id) || (x.kind !== 'comment' && ANY_PRIORITY.test(x.body || ''))));
-                return { state: !earlier ? 'clear' : codexFindingsAnswered(input) ? 'answered' : 'blocking', out, stoodIn: true };
+                const codex = input.feedback.filter((x) => x.author === CODEX_BOT);
+                const inThreads = codex.some((x) => Number.isInteger(x.id));
+                const inText = codex.some((x) => !Number.isInteger(x.id) && ANY_PRIORITY.test(x.body || ''));
+                const earlier = inText ? 'blocking' : !inThreads ? 'clear' : codexFindingsAnswered(input) ? 'answered' : 'blocking';
+                return { state: earlier, out, stoodIn: true };
               }
 
               // Approval: the latest `labeled` event for human-approved must be by the

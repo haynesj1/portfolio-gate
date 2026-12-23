@@ -2490,6 +2490,31 @@ test('#52: findings Codex raised on earlier commits are not the stand-in\'s to c
   expectState(outPr({}, stood, { author: CODEX_BOT, body: '![P1 Badge](https://img.shields.io/badge/P1-orange) x', commitId: 'C1', createdAt: '2026-12-18T09:00:00Z' }), 'failure', `${UNRESOLVED} — ${STOOD}`);
 });
 
+// clear80#81 at 6960220: the one Codex review of 211 on record whose finding is in its own text, with no line comment.
+const textFinding = (extra = {}) => ({ kind: 'review', author: CODEX_BOT, commitId: 'C1', createdAt: '2026-12-18T09:00:00Z',
+  body: '<!-- codex-code-review-finding:v1 -->\n\n### 💡 Codex Review\n\nhttps://github.com/haynesj1/clear80/blob/C1/scripts/ci/__pycache__/x.pyc#L1\n**<sub><sub>![P1 Badge](https://img.shields.io/badge/P1-orange?style=flat)</sub></sub>  Remove the committed Python bytecode**', ...extra });
+test('#52: a finding that is only in a Codex review\'s text blocks whatever the threads say; only Codex or review:override ends it', () => {
+  const stood = standV(); const answered = [cFinding(1), cReply(1)];
+  const blocked = `${UNRESOLVED} — ${STOOD}`;
+  const checked = { files: sensitivePr.files };
+  const normal = { files: [f('.github/workflows/ci.yml')] };
+  const approved = { labels: ['human-approved'], labelEvents: [label('2026-12-19T19:00:00Z')] };
+  const ruled = [rulingV('H', 'none-stand', { at: REVIEWED }), checkV('H', 'pass')];
+  // without it these pass, or wait for the owner alone
+  expectState(outPr(checked, stood, ...answered, ...ruled), 'success', `risk:checked: check passed; no reviewer finding stands — ${SENS}; ${STOOD}`);
+  assert.equal(g.decide(outPr({ ...normal, ...approved }, stood, ...answered)).state, 'success');
+  for (const text of [textFinding(), textFinding({ commitId: undefined }), textFinding({ kind: 'comment', commitId: undefined }), textFinding({ body: '![P3 Badge](https://img.shields.io/badge/P3-lightgrey) x' })]) {
+    for (const threads of [[], answered]) {
+      expectState(outPr({}, stood, text, ...threads), 'failure', blocked);
+      expectState(outPr(checked, stood, text, ...threads, ...ruled), 'failure', blocked);
+      expectState(outPr({ ...normal, ...approved }, stood, text, ...threads), 'failure', blocked);
+    }
+  }
+  const over = { labels: ['review:override'], labelEvents: [label('2026-12-19T19:00:00Z', { label: 'review:override' })] };
+  expectState(outPr(over, stood, textFinding(), ...answered), 'success', `risk:agent; review findings overridden by owner — ${STOOD}`);
+  expectState(outPr({ feedback: [codex('H'), limitSaid(), stood, textFinding(), ...answered] }), 'success', 'risk:agent (agent-safe) and reviewed'); // Codex is back and read it
+});
+
 test('#52: a failed Codex review is no finding: pending on any branch, with or without the limit comment; review:override still passes it', () => {
   for (const headRef of ['claude/7', 'dependabot/npm/x', 'codex/7']) {
     expectState(outPr({ headRef, feedback: [failedState()] }), 'pending', WAITS);
@@ -2506,6 +2531,61 @@ test('#52: the note stays whole within 140 characters, before a carried approval
   const long = 'src/some/very/long/folder/name/that/goes/on/and/on/reveal/Component.tsx';
   const d = g.decide(outPr({ files: [f(long, '+x', { additions: 10 })], policy: g.parseOpsPolicy(`${OPS}pivotal_paths:\n  - src/some/\n`) }, standV())).description;
   assert.ok(d.length <= 140 && d.endsWith(`Component.tsx; ${STOOD}`), d);
+});
+
+const KINDS = [
+  'Reviewer has unresolved findings on this commit (or review:blocking)',
+  'human-approved and reviewed',
+  'human-approved; review findings overridden by owner',
+  'human-approved; reviewer findings answered, not resolved',
+  'risk:agent (agent-safe) and reviewed',
+  'risk:agent; review findings overridden by owner',
+  'risk:checked: check found gaps',
+  'risk:checked: check passed and reviewed',
+  'risk:checked: check passed; no reviewer finding stands',
+  'risk:checked: check passed; review findings overridden by owner',
+  'risk:checked: check unclear; waiting for human-approved',
+  'risk:checked: human-approved and reviewed',
+  'risk:checked: human-approved; review findings overridden by owner',
+  'risk:checked: waiting for human-approved',
+  'risk:checked: waiting for the check of this commit',
+  'risk:low and reviewed',
+  'risk:low; review findings overridden by owner',
+  'risk:normal: approval predates this commit; remove and re-add human-approved',
+  'risk:normal: waiting for human-approved',
+];
+test('#52: no reason, however long, pushes the note out of a status', () => {
+  const deep = `src/${'very-long-folder/'.repeat(12)}Component.tsx`;
+  const old = [cFinding(1), cReply(1)];
+  const ruled = rulingV('H', 'none-stand', { at: REVIEWED });
+  const approved = { labels: ['human-approved'], labelEvents: [label('2026-12-19T19:00:00Z')] };
+  const over = { labels: ['review:override'], labelEvents: [label('2026-12-19T19:00:00Z', { label: 'review:override' })] };
+  const stale = { labels: ['human-approved'], labelEvents: [label('2026-12-19T18:00:00Z')] };
+  const pivotal = { files: [f(deep, '+x', { additions: 10 })], policy: g.parseOpsPolicy(`${OPS}pivotal_paths:\n  - src/\n`) };
+  const sensitive = { files: [f(deep, '+x', { additions: 10 })], policy: { ...sensitivePr.policy, sensitivePaths: ['src/'] } };
+  const seen = new Set();
+  for (const tier of [{}, { files: [f('README.md')] }, pivotal, { files: sensitivePr.files }, sensitive]) {
+    for (const labels of [{}, approved, over, stale, { labels: ['human-approved', 'review:override'], labelEvents: [...approved.labelEvents, ...over.labelEvents] }]) {
+      for (const more of [[], old, [...old, ruled]]) {
+        for (const check of [[], [checkV('H', 'pass')], [checkV('H', 'fail')], [checkV('H', 'unclear')]]) {
+          for (const result of ['clear', 'blocking']) {
+            const d = g.decide(outPr({ ...tier, ...labels }, standV(result), ...more, ...check));
+            assert.ok(d.stoodIn && d.description.length <= 140 && d.description.includes(STOOD), `${d.description.length} ${d.description}`);
+            seen.add(d.description);
+          }
+        }
+      }
+    }
+  }
+  // Every kind of status past the review step was among them, and some reasons were shortened.
+  assert.deepEqual([...new Set([...seen].map((d) => d.split(' \u2014 ')[0]))].sort(), KINDS);
+  assert.ok([...seen].some((d) => d.includes('\u2026')));
+  // A carried approval's note follows it, and is what gives way, also when the base branch has a long name.
+  for (const baseRef of ['main', `release/${'x'.repeat(90)}`]) {
+    const c = carryIn({ baseRef });
+    const d = g.decide({ ...c, headRef: 'claude/7', feedback: [failedState(c.headSha), limitSaid(), standV('clear', { sha: c.headSha })] }).description;
+    assert.ok(d.length <= 140 && /^human-approved and reviewed \u2014 /.test(d) && d.includes(STOOD), d);
+  }
 });
 
 test('#52: the off switch: no stand-in counts', () => {

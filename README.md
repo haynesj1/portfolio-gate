@@ -128,7 +128,7 @@ portfolio-ops decision 0033; issue #52. When Codex's allowance is used up it rev
 
 What it never does:
 - **Win over Codex.** Any other state of Codex's for the head (running, or completed with or without findings) decides, whenever it comes, so a review Codex starts later takes over from the stand-in.
-- **Clear Codex's earlier findings.** Codex would have read them again. With any on the PR the stand-in counts as answered findings do (see above), or as unresolved ones when not every thread is answered.
+- **Clear Codex's earlier findings.** Codex would have read them again. With any on the PR the stand-in counts as answered findings do (see above), or as unresolved ones when not every thread is answered (a reply counts; the gate cannot see that a thread was resolved). A finding that is only in the text of a Codex review, with no thread, cannot be answered: the PR stays blocked until Codex is back and reviews it, or the owner adds `review:override` on that commit.
 - **Replace anything else.** `review:blocking` and other reviewers' findings come first, a `risk:checked` PR still needs its check, a `risk:normal` PR still needs `human-approved`, and `codex/` and other branches still need Codex.
 
 Every status that rests on one says `Claude review stood in for Codex`, and the job summary says it too, so each such merge can be found. While a PR waits for one the status reads `Waiting for a completed review of this commit — Codex says its usage limit is reached`.
