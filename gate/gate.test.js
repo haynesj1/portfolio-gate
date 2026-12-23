@@ -2677,6 +2677,8 @@ test('#54: one change, or several one on top of the other, pass without human-ap
   // The lines come from the commit messages, in the order of the commits; a mention inside a line is none.
   const [one, two] = pr54(['A', 'B', 'C']).signed.lines;
   assert.deepEqual(g.signedLines([`Change the purpose\n\nDashboard edit: {"id":"x"}\n${one}`, 'Merge branch main', undefined, `x\n${two}\n`, `see ${one}`]), [one, two]);
+  // One that is not in the form is handed on too, so that it counts against the PR: it is never passed over.
+  assert.deepEqual(g.signedLines([`Dashboard signature: x\n${one}`]), ['Dashboard signature: x', one]);
 });
 
 test('#54: each point that must hold, broken: judged as today, and the reason is said', () => {

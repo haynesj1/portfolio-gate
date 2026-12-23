@@ -10,7 +10,7 @@ A merge gate for repositories where AI coding agents open pull requests. It sets
 | `risk:low` | docs, added tests, Dependabot patch bumps, deletion-only dead-code removal, approved copies of shared files; never a PR that touches a `pivotal_paths` or `sensitive_paths` file, or a checklist or spec file (see below) | nothing more |
 | `risk:agent` | an agent PR that meets every agent-safe rule (opt-in per repo, see below) | nothing more |
 | `risk:checked` | an agent PR kept out of `risk:agent` **only** by its size, a `sensitive_paths` file, a checklist or spec file, a deleted file, or a removed or skipped test (see below) | a `check-verdict` of `pass` for the head commit, or `human-approved` on it |
-| `risk:normal` | everything else, including any PR that touches a `pivotal_paths` file (the short list), and any PR whose linked issue is marked as an item of the fixed list (see below) | the owner's `human-approved` label on this exact commit |
+| `risk:normal` | everything else, including any PR that touches a `pivotal_paths` file (the short list), and any PR whose linked issue is marked as an item of the fixed list (see below) | the owner's `human-approved` label on this exact commit; or, for a PR that is exactly the vision changes he saved in his dashboard, their signatures (see below) |
 
 The `.ops.yml` lists (on the default branch) apply before `risk:low` is decided, on both the old and new path of a rename. A PR that changes any `pivotal_paths` file is `risk:normal` whatever the file type, with the reason `pivotal path <name>`. A PR that changes any `sensitive_paths` file is never `risk:low`: it is `risk:checked` or `risk:normal` by the rules below. With no `.ops.yml`, or empty lists, nothing changes. Two cases are decided before the lists are read and are unchanged: approved copies (their content is approved by hash, and every listed copy is a protected path anyway) and Dependabot patch bumps of manifests.
 
@@ -211,6 +211,31 @@ Updating a branch from main (GitHub's "Update branch", a merge of the base branc
 The status then reads as before, followed by the reason the pull request needed the owner and a note, for example `human-approved and reviewed — pivotal path src/routes/reveal/x.ts; approved at 1a2b3c4, since then only updates from main` (the reason is shortened first, so the note stays whole), and the job summary names the commit it was carried from. A carried approval does not stand in for a missing Claude review of a `codex/` PR; only a direct approval of the head does. Everything else fails closed and keeps `approval predates this commit`: a failed read, 300 or more files in a compare (the list may be cut off), a file with no patch (binary or too large) unless it is a rename with no change, a patch whose lines do not add up to its counts, a raw diff that is unreadable, shows a binary file or lists a different number of files, 250 or more commits in the pull request, more than ten updates in a row, or a head that is not a commit SHA. `review:override` is never carried.
 
 The evidence is read only when `human-approved` is on the pull request, given directly by the owner, and not already valid for the head: the commit parents from the commit list the gate already reads, force pushes and base changes from the timeline it already reads, one read of the base branch tip, one workflow-run list per earlier head looked at (nearest first), one compare per merge (its other parent against the base tip), and a compare and a raw diff for each head from the new head back to A, all by SHA. It never checks out or runs pull request code, and the re-check after a pass repeats none of these reads.
+
+## Changes the owner saved in his dashboard
+
+The owner can change an app's vision in his own dashboard. Its site checks his sign-in and signs what the change does to `docs/vision.json` and `docs/vision.md`; portfolio-ops writes the change into a pull request, with the signature in the commit message. Such a PR needs no `human-approved`, because he typed the change and saved it himself (portfolio-ops decision 0030, answer a; issue #54). It passes when, and only when, all of these hold:
+
+1. **Nothing but the vision.** It goes into the default branch, read by name. It changes `docs/vision.json`, or that and `docs/vision.md`: both modified, not added, removed or renamed.
+2. **The lines.** Its commit messages hold 1 to 300 lines that start with `Dashboard signature:`, and every one has the exact form: `Dashboard signature: v1 <time> <json before> <md before> <json after> <md after> <signature>`. The four are SHA-256 in hex.
+3. **The key.** Every signature (Ed25519) holds for a key in `EDIT_KEYS`. What is signed is `portfolio-ops vision edit v1`, `<owner>/<repo>`, the time and the four fingerprints, joined by line feeds. The repository's name comes from the run, never from the PR.
+4. **One follows on from the other,** in the order of the commits: the first starts from the two files on the default branch as it is now, each next one from what the one before it left, and the last ends at the two files at the head commit.
+5. **The default branch has not moved on:** the two files there are the same now as where the PR branched off.
+6. **Ordinary files.** At all three commits both are files with mode 100644 whose text gives git's own id. So a link, or a text that was cut off, never counts.
+7. **The time.** None is more than 7 days old, more than 5 minutes ahead, or before the one above it.
+8. **Everything else as always:** the review of the head commit is complete and clear (not overruled), no ruling says that a finding stands, it is no draft, and its linked issue, if any, is not marked for the fixed list.
+
+The status then reads `risk:normal: signed by Jordan's dashboard, and reviewed`. The label stays `risk:normal`, and the gate adds no `human-approved`. **If any point fails, or a read does, the PR is judged exactly as if there were no signature**, and the job summary says which one, for example `signed by Jordan's dashboard: does not count, because signature 1 is more than 7 days old`.
+
+The files are read only when all else holds, so no other PR costs a read: the tip of the default branch, the commit the PR branched from, and one query for the two files at the three commits. The re-check after a pass reads them again, so a default branch that moved in between takes the pass back.
+
+**The keys** are public halves, 64 hex digits each, in the list `EDIT_KEYS` in `gate/gate.js`. `scripts/make-edit-key.js` in portfolio-ops, which only the owner runs, prints one; the private half goes straight to the dashboard's site. Two may stand there while a new one takes the place of the old one.
+
+**Off switch:** an empty list (`const EDIT_KEYS = [];`). Then no PR passes this way, and nothing more is read. That is how it stands until the first key is added.
+
+**Residual risk.** Whoever holds the private half, or can save in the dashboard as the owner, can change a vision without him: the reviewer still reads it, and nothing but those two files can be changed. After an undo the files are the same bytes as before the change, so its old signature fits once more until it is 7 days old; somebody with the owner's GitHub identity, which agents have, could put that one change back, in his own words. And as with `human-approved`, a pass is not taken back when the default branch moves after the re-check.
+
+`gate/signed-edit-example/signed-edit.json` is one signed change of a made-up vision, made by portfolio-ops's own code with a key that was thrown away. portfolio-ops has the same file, and both test suites hold it to one hash, so neither side can change the signed text alone.
 
 ## Where the gate runs
 
