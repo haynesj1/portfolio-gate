@@ -15,7 +15,9 @@ const PROTECTED = [
 // An app's checklist and its specs: the system's own records (portfolio-ops decision 0028, Part 1, item 3). Not
 // protected: a PR that changes one is at least risk:checked, so the check confirms the record matches what the PR
 // built. Never risk:low or risk:agent, although TEST_PATH reads `specs/` as a test folder and DOC_PATH `docs/` as docs.
-const RECORD_PATHS = [/^specs\//, /^docs\/features\.json$/];
+// So too the look files, the looks the owner chose in a design sitting (decision 0034, Part 1, item 5).
+const LOOK = /^docs\/design\//;
+const RECORD_PATHS = [/^specs\//, /^docs\/features\.json$/, LOOK];
 // Files named as tests: a test runner finds them by their name.
 const TEST_FILE_NAME = [
   /\.(test|spec)\.[cm]?[jt]sx?$/, /(^|\/)test_[^/]*\.py$/, /_test\.(py|go|rs|exs?)$/, /_spec\.rb$/,
@@ -60,7 +62,7 @@ const ACTIONS_BOT = 'github-actions[bot]';
 
 const isProtected = (f) => PROTECTED.some((r) => r.test(f));
 const isRecord = (f) => RECORD_PATHS.some((r) => r.test(f));
-const recordWhy = (f) => `checklist or spec file ${f}`;
+const recordWhy = (f) => `${LOOK.test(f) ? 'look file' : 'checklist or spec file'} ${f}`;
 // Markdown under the top-level `specs/` is a spec: prose, never a test, so its lines are not counted as tests.
 const isTest = (f) => TEST_PATH.some((r) => r.test(f)) && !/^specs\/.*\.md$/.test(f);
 const isDoc = (f) => DOC_PATH.some((r) => r.test(f));
@@ -242,7 +244,7 @@ const scriptsOnlyFor = (f, name, contents) => name === f.filename && PACKAGE_JSO
 // Agent-safe tier (portfolio-ops decision 0005). Opt-in per repo through
 // `.ops.yml` on the default branch (a protected path, so agents can't change
 // it in a PR). A PR qualifies only if it is an agent PR for a linked, queued,
-// non-pivotal issue, touches no protected, dependency, checklist or spec,
+// non-pivotal issue, touches no protected, dependency, record,
 // sensitive or pivotal path, doesn't lower the number of tests or assertions
 // or skip a test, and stays under the size cap.
 // Only the keys below are read, so a tiny parser is enough (no YAML library).
@@ -526,7 +528,7 @@ function agentSafe({ headRef, files, policy, issue, manifestContents }) {
 
 // Checked tier (issue #21). An ALLOWLIST of the agentSafe reason codes that may
 // put a PR in risk:checked: over agent_max_lines, a sensitive_paths file, a
-// checklist or spec file (`record`, decision 0028), a deleted file, a removed
+// checklist, spec or look file (`record`), a deleted file, a removed
 // or skipped test. Any other code, including one added to agentSafe later,
 // keeps the PR at risk:normal.
 const CHECKABLE_REASONS = new Set(['size', 'sensitive', 'record', 'deleted', 'tests']);
@@ -687,7 +689,7 @@ function classify({ author, title, labels, files, commitAuthors = [], headRef, p
   // `.ops.yml` lists (issue #26), checked on both paths of a rename. A
   // pivotal_paths file is risk:normal whatever its type, and whatever
   // pivotal_spec_check says (decision 0026; issue #43); a sensitive_paths file,
-  // and a checklist or spec file (decision 0028), is never risk:low and falls to
+  // and a checklist, spec or look file, is never risk:low and falls to
   // risk:checked or risk:normal below.
   const names = files.flatMap(pathsOf);
   const pivotal = names.filter((n) => matchesAny(n, policy?.pivotal || [])).map((n) => `pivotal path ${n}`);

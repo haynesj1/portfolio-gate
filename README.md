@@ -7,9 +7,9 @@ A merge gate for repositories where AI coding agents open pull requests. It sets
 
 | Tier (label) | What puts a PR there | What passes it, once reviewed |
 |---|---|---|
-| `risk:low` | docs, added tests, Dependabot patch bumps, deletion-only dead-code removal, approved copies of shared files; never a PR that touches a `pivotal_paths` or `sensitive_paths` file, or a checklist or spec file (see below) | nothing more |
+| `risk:low` | docs, added tests, Dependabot patch bumps, deletion-only dead-code removal, approved copies of shared files; never a PR that touches a `pivotal_paths` or `sensitive_paths` file, or a checklist, spec or look file (see below) | nothing more |
 | `risk:agent` | an agent PR that meets every agent-safe rule (opt-in per repo, see below) | nothing more |
-| `risk:checked` | an agent PR kept out of `risk:agent` **only** by its size, a `sensitive_paths` file, a checklist or spec file, a deleted file, or a removed or skipped test (see below) | a `check-verdict` of `pass` for the head commit, or `human-approved` on it |
+| `risk:checked` | an agent PR kept out of `risk:agent` **only** by its size, a `sensitive_paths` file, a checklist, spec or look file, a deleted file, or a removed or skipped test (see below) | a `check-verdict` of `pass` for the head commit, or `human-approved` on it |
 | `risk:normal` | everything else, including any PR that touches a `pivotal_paths` file (the short list), and any PR whose linked issue is marked as an item of the fixed list (see below) | the owner's `human-approved` label on this exact commit |
 
 The `.ops.yml` lists (on the default branch) apply before `risk:low` is decided, on both the old and new path of a rename. A PR that changes any `pivotal_paths` file is `risk:normal` whatever the file type, with the reason `pivotal path <name>`. A PR that changes any `sensitive_paths` file is never `risk:low`: it is `risk:checked` or `risk:normal` by the rules below. With no `.ops.yml`, or empty lists, nothing changes. Two cases are decided before the lists are read and are unchanged: approved copies (their content is approved by hash, and every listed copy is a protected path anyway) and Dependabot patch bumps of manifests.
@@ -42,6 +42,12 @@ A PR that changes a checklist or spec file (added, modified, removed, or either 
 
 A spec is prose, so Markdown under the top-level `specs/` folder is not read as a test file: its lines are not counted as tests, assertions or skips, and deleting a spec is a deleted file. A `specs/` folder anywhere else is still a test folder, and other files under `specs/` keep the test rules.
 
+### Look files too (portfolio-ops decision 0034)
+
+A look file holds the look the owner chose for a screen in a design sitting, with its picture: any file under the top-level `docs/design/` folder. It changes only in a sitting (Part 1, item 5), so every rule above for a checklist or spec file holds for it, with the reason `look file <path>`. The check passes a change there only when it comes from a sitting and quotes his words; that rule is in the check's own instructions, not here. A look file with no queued issue behind it waits for `human-approved`.
+
+Decision 0034 names each app's `.ops.yml` (`sensitive_paths`) for this. The gate does the same for every repository at once, so no `.ops.yml` lists `docs/design/`.
+
 ## Answered findings wait for `human-approved`
 
 Codex reports `has_unresolved_findings: true` until a person resolves each of its threads, even when every finding was fixed and answered. The gate therefore has a review state `answered`, used in place of a block only when all of these hold:
@@ -58,7 +64,7 @@ Most of the owner's approvals are on agent PRs that only need someone to confirm
 
 - it changes more than `agent_max_lines` lines;
 - it touches a `sensitive_paths` file;
-- it touches a checklist or spec file (`docs/features.json`, or a file under `specs/`; decision 0028, above);
+- it touches a checklist or spec file (`docs/features.json`, or a file under `specs/`; decision 0028, above), or a look file (under `docs/design/`; decision 0034, above);
 - it deletes a file;
 - it removes or skips a test (the test count falls, a test file is deleted or moved out of test discovery, or a skip is added).
 
@@ -152,13 +158,13 @@ Because agents act as the owner, a forged verdict is possible. It can only reduc
 Off unless the repo's `.ops.yml` **on the default branch** says `agent_safe: true` (the gate never reads the PR's copy, and `.ops.yml` is a protected path). A PR is agent-safe only if all of these hold:
 
 - its branch is `claude/…` or `codex/…`, and it implements a linked issue (`claude/<n>`, `codex/<n>`, or `Closes #n`) that is open, queued (`ready` or `in-progress`) and **not** marked as an item of the fixed list (labelled `pivotal` now or since the cut-over, a `Fixed list:` line, or unreadable; see above);
-- it touches no protected path, no dependency manifest, no checklist or spec file, nothing under `sensitive_paths` or `pivotal_paths` from `.ops.yml`, and deletes no file (a rename is checked on both its old and new path).
+- it touches no protected path, no dependency manifest, no checklist, spec or look file, nothing under `sensitive_paths` or `pivotal_paths` from `.ops.yml`, and deletes no file (a rename is checked on both its old and new path).
   A changed `package.json` (at the root or in a folder) is not a dependency manifest here only when the gate read it at the head commit and at the merge base and both texts show that nothing changed but `scripts` entries: no other key, no script npm runs on install (`preinstall`, `install`, `postinstall`, `prepublish`, `preprepare`, `prepare`, `postprepare`, `dependencies`) or that such a script reaches (named in it as a whole word, transitively, with npm's `pre`/`post` scripts; a wildcard, variable or substitution in a reached script makes every script reached), and no added or changed script that installs or downloads something, itself or through any script it runs (named in it, an npm alias such as `npm t`, or a `pre`/`post` script, transitively). Any package-manager, installer or downloader word (`npm`, `yarn`, `pnpm`, `bun`, `pip`, `curl`, `install`, …; `MANAGER_WORDS` in `gate/gate.js`) counts as installing, except a strict run of a script in the same file (`npm run <script>`, `npm test`, `yarn <script>` and the like, with no flags); a variable, a script wildcard, or a run in another folder or package (`--prefix`, `-w`, `cd`, …) in what it runs keeps it a dependency change. A failed read, a file it cannot parse, a rename, an added or removed file, or a missing patch keeps it a dependency change (issue #34, decision 0023 answer 5a). Lock files and package-manager config are always dependency changes;
 - the number of tests or assertions does not fall, and no test is skipped. Test-declaring and asserting lines are counted separately, removed against added, across the whole PR, so an edited, renamed or moved test is fine; a deleted test file, or one moved out of test discovery, still fails. Added lines count in full only in files a runner finds by name (such as `*.test.ts`, `test_*.py`, `*_test.go`), and not when they are comments; in any other file they can only offset removed lines of that same file. Lines in Markdown files outside test folders, specs under the top-level `specs/` folder included, are not counted at all (a repo that runs tests from Markdown, such as doctests, should not rely on this tier for Markdown changes);
 - it changes at most `agent_max_lines` lines (default 400);
 - a reviewer bot has cleared the head commit, as for every tier. CI checks are required separately by the repo's ruleset.
 
-A PR that fails only the size, `sensitive_paths`, checklist or spec file, deleted-file or test rules is `risk:checked` (see [Checked tier](#checked-tier-riskchecked)) unless `.ops.yml` says `checked_tier: false`.
+A PR that fails only the size, `sensitive_paths`, checklist, spec or look file, deleted-file or test rules is `risk:checked` (see [Checked tier](#checked-tier-riskchecked)) unless `.ops.yml` says `checked_tier: false`.
 
 ```yaml
 # .ops.yml (example)
