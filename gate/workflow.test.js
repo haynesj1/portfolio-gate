@@ -24,7 +24,7 @@ const labelled = (at, extra = {}) => ({ event: 'labeled', label: { name: 'human-
 const run = (sha, at, pr = 1, path = '.github/workflows/pr-gate.yml') => ({ head_sha: sha, created_at: at, path, pull_requests: [{ number: pr }] });
 const code = [{ filename: 'src/app.ts', status: 'modified', patch: '+x', additions: 1 }];
 
-function harness({ headSha = 'H', event = 'pull_request_target', action = 'synchronize', files = code, comments = [], timeline = [], runs = [], labels = [], headRef = 'feature', ops = null, issue = null, openPrs = [], issueEvent = null, pushRef = undefined, reviewComments = [], baseSha = 'BASE', contents = {}, mergeBase = undefined, commits = [{ author: { login: OWNER } }], baseRef = 'main', baseTip = undefined, compareData = {}, rawDiffs = {}, issueEvents = [] }) {
+function harness({ headSha = 'H', event = 'pull_request_target', action = 'synchronize', files = code, comments = [], timeline = [], runs = [], labels = [], headRef = 'feature', ops = null, issue = null, openPrs = [], issueEvent = null, pushRef = undefined, repoName = 'r', reviewComments = [], baseSha = 'BASE', contents = {}, mergeBase = undefined, commits = [{ author: { login: OWNER } }], baseRef = 'main', baseTip = undefined, compareData = {}, rawDiffs = {}, issueEvents = [] }) {
   const written = []; const added = []; const removed = []; const summary = []; const seenRefs = []; const contentReads = []; const compares = []; const refReads = []; const runReads = []; const issueEventReads = [];
   const github = {
     paginate: async (fn, args) => fn(args),
@@ -83,7 +83,7 @@ function harness({ headSha = 'H', event = 'pull_request_target', action = 'synch
     },
   };
   const context = {
-    ref: pushRef, repo: { owner: OWNER, repo: 'r' }, eventName: event, serverUrl: 'https://github.com', runId: 42,
+    ref: pushRef, repo: { owner: OWNER, repo: repoName }, eventName: event, serverUrl: 'https://github.com', runId: 42,
     payload: issueEvent || { action, label: action === 'labeled' ? { name: 'human-approved' } : undefined, pull_request: { number: 1, updated_at: '2026-11-06T10:00:00Z' } },
   };
   const core = { info() {}, warning() {}, summary: { addHeading() { return this; }, addList(l) { summary.push(...l); return this; }, write: async () => {} } };
@@ -1194,6 +1194,10 @@ test('workflow: a Claude review stands in while Codex says it is out, read from 
   await passed.run();
   assert.deepEqual([passed.gate().state, passed.gate().description], ['success', 'risk:checked: check passed and reviewed — sensitive path src/auth/login.ts; Claude review stood in for Codex']);
   assert.ok(passed.summary.includes('review: clear (Claude review stood in for Codex)'));
+  // in portfolio-gate itself none counts (NO_STANDIN_REPOS): the name comes from GitHub's own context
+  const own = pr([failed, said, stood, verdict('check', 'H', 'pass', OWNER, '2026-12-19T19:10:00Z')], { repoName: 'portfolio-gate' });
+  await own.run();
+  assert.deepEqual([own.gate().state, own.gate().description], ['pending', 'Waiting for a completed review of this commit — Codex says its usage limit is reached']);
   // the head arrived after the comment (this PR's first gate run on it), the comment was edited, or a force push came since
   for (const [comments, extra] of [
     [[failed, said, stood], { runs: [run('H', '2026-12-19T18:42:55Z')] }],

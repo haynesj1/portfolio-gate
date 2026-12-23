@@ -2374,7 +2374,7 @@ const failedState = (sha = 'H') => ({ kind: 'comment', author: CODEX_BOT, create
   body: `<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {"code_review":{"commit_sha":"${sha}","has_any_findings":true,"has_unresolved_findings":true,"status":"failed"},"security_review":{"commit_sha":null,"has_any_findings":null,"has_unresolved_findings":null,"status":null}} -->` });
 const limitSaid = (at = SAID, extra = {}) => ({ kind: 'comment', author: CODEX_BOT, body: LIMIT_TEXT, createdAt: at, updatedAt: at, ...extra });
 const standV = (result = 'clear', { sha = 'H', at = REVIEWED, author = OWNER, ...o } = {}) => ({ ...marker('standin-review', sha, result, { author, at, ...o }), updatedAt: at });
-const outPr = (over = {}, ...feedback) => ({ ...agentPr, headAdoptedAt: ARRIVED, feedback: [failedState(), limitSaid(), ...feedback], ...over });
+const outPr = (over = {}, ...feedback) => ({ ...agentPr, repo: 'clear80', headAdoptedAt: ARRIVED, feedback: [failedState(), limitSaid(), ...feedback], ...over });
 const STOOD = 'Claude review stood in for Codex';
 const WAITS = 'Waiting for a completed review of this commit';
 const OUT = `${WAITS} — Codex says its usage limit is reached`;
@@ -2419,12 +2419,37 @@ test('#52: no stand-in, or one that is not exactly right, leaves the PR waiting'
   assert.equal(g.decide(outPr({}, standV('clear', { body: `${line}\n🤖 Agent: read the whole diff.` }))).state, 'success');
 });
 
-test('#52: a blocking stand-in blocks, the newest wins, and a tie that disagrees counts as none', () => {
-  const later = '2026-12-19T19:10:00Z';
+test('#52: any blocking stand-in for the commit blocks, whenever it or a clear one was written', () => {
+  const later = '2026-12-19T23:10:00Z'; const blocked = `${UNRESOLVED} — ${STOOD}`;
   expectState(outPr({}, standV('blocking')), 'failure', `${UNRESOLVED} — ${STOOD}`);
   expectState(outPr({}, standV(), standV('blocking', { at: later })), 'failure', `${UNRESOLVED} — ${STOOD}`);
-  expectState(outPr({}, standV('blocking'), standV('clear', { at: later })), 'success', `risk:agent (agent-safe) and reviewed — ${STOOD}`);
-  expectState(outPr({}, standV('blocking'), standV()), 'pending', OUT);
+  // A second session started after four hours, and the slow first one had found something: its finding is not cancelled.
+  expectState(outPr({}, standV('blocking'), standV('clear', { at: later })), 'failure', blocked);
+  expectState(outPr({}, standV('blocking'), standV()), 'failure', blocked);
+  expectState(outPr({}, standV('blocking', { at: '2026-12-19T18:42:43Z' }), standV()), 'failure', blocked); // before Codex said it is out
+  expectState(outPr({}, { ...standV('blocking'), createdAt: null, updatedAt: null }, standV()), 'failure', blocked); // no readable time
+  expectState(outPr({ files: sensitivePr.files }, standV('blocking'), standV('clear', { at: later }), checkV('H', 'pass')), 'failure', blocked);
+  // a new commit needs a new review; the owner's review:override passes this one; Codex's own review of it decides
+  expectState(outPr({}, standV('blocking', { sha: 'OLD' }), standV()), 'success', `risk:agent (agent-safe) and reviewed — ${STOOD}`);
+  const over = { labels: ['review:override'], labelEvents: [label('2026-12-19T23:30:00Z', { label: 'review:override' })] };
+  expectState(outPr(over, standV('blocking'), standV('clear', { at: later })), 'success', `risk:agent; review findings overridden by owner — ${STOOD}`);
+  expectState(outPr({ feedback: [codex('H'), limitSaid(), standV('blocking')] }), 'success', 'risk:agent (agent-safe) and reviewed');
+  // between a clear one and one with another result the newest decides, and a tie counts as none
+  expectState(outPr({}, standV('pass'), standV('clear', { at: later })), 'success', `risk:agent (agent-safe) and reviewed — ${STOOD}`);
+  expectState(outPr({}, standV(), standV('pass', { at: later })), 'pending', OUT);
+  expectState(outPr({}, standV(), standV('pass')), 'pending', OUT);
+});
+
+test('#52: no stand-in counts in portfolio-gate, nor where the gate does not know its repository', () => {
+  for (const repo of ['portfolio-gate', 'Portfolio-Gate', undefined, null, '']) {
+    for (const result of ['clear', 'blocking']) {
+      for (const files of [[f('README.md')], agentPr.files]) expectState(outPr({ repo, files }, standV(result)), 'pending', OUT);
+    }
+  }
+  assert.deepEqual([...g.NO_STANDIN_REPOS], ['portfolio-gate']);
+  for (const repo of ['clear80', 'portfolio-ops', 'portfolio']) assert.equal(g.decide(outPr({ repo }, standV())).state, 'success', repo);
+  // Codex's own review counts there as before, and so does the owner's review:override
+  expectState(outPr({ repo: 'portfolio-gate', feedback: [codex('H')] }), 'success', 'risk:agent (agent-safe) and reviewed');
 });
 
 test('#52: both of Codex\'s own signs are needed: the failed state for this commit, and the limit comment after it arrived', () => {
@@ -2480,22 +2505,32 @@ test('#52: only claude/ branches; a codex/ PR keeps needing Codex', () => {
 test('#52: findings Codex raised on earlier commits are not the stand-in\'s to clear', () => {
   const stood = standV(); const old = cFinding(1); const reply = cReply(1);
   expectState(outPr({}, stood, old), 'failure', `${UNRESOLVED} — ${STOOD}`); // nobody answered it
-  expectState(outPr({}, stood, old, reply), 'failure', `${UNRESOLVED} — ${STOOD}`); // answered: blocks risk:agent, as today
+  // answered, in a tier that merges by itself: nothing is left to fix, and only Codex can say that the answers hold
+  for (const files of [agentPr.files, [f('README.md')]]) {
+    expectState(outPr({ files }, stood, old, reply), 'pending', OUT);
+    expectState(outPr({ files }, stood, old), 'failure', `${UNRESOLVED} — ${STOOD}`);
+    expectState(outPr({ files }, standV('blocking'), old, reply), 'failure', `${UNRESOLVED} — ${STOOD}`);
+    expectState(outPr({ files }, stood, old, reply, rulingV('H', 'none-stand', { at: REVIEWED })), 'pending', OUT);
+    expectState(outPr({ files }, stood, old, reply, rulingV('H', 'stands')), 'failure', 'Ruling for this commit: a reviewer finding stands');
+    const tier = files === agentPr.files ? 'agent' : 'low';
+    expectState(outPr({ files, labels: ['review:override'], labelEvents: [label('2026-12-19T19:00:00Z', { label: 'review:override' })] }, stood, old, reply), 'success', `risk:${tier}; review findings overridden by owner — ${STOOD}`);
+    // Codex itself reviewed this commit: its own flag on answered findings fails these tiers, as before
+    expectState(outPr({ files, feedback: [codex('H', true), limitSaid(), old, reply] }), 'failure', UNRESOLVED);
+  }
   const checked = { files: sensitivePr.files };
   expectState(outPr(checked, stood, old, checkV('H', 'pass')), 'failure', `${UNRESOLVED} — ${STOOD}`); // not answered: no ruling can take it up
   expectState(outPr(checked, stood, old, reply, checkV('H', 'pass')), 'pending', `risk:checked: waiting for human-approved — reviewer findings answered, not resolved — sensitive path \u2026n.ts; ${STOOD}`);
   // a ruling settles them, as it does today, and then the check decides
   expectState(outPr(checked, stood, old, reply, rulingV('H', 'none-stand', { at: REVIEWED }), checkV('H', 'pass')), 'success', `risk:checked: check passed; no reviewer finding stands — ${SENS}; ${STOOD}`);
-  // a finding in the body of an earlier Codex review has no thread to answer: it blocks
-  expectState(outPr({}, stood, { author: CODEX_BOT, body: '![P1 Badge](https://img.shields.io/badge/P1-orange) x', commitId: 'C1', createdAt: '2026-12-18T09:00:00Z' }), 'failure', `${UNRESOLVED} — ${STOOD}`);
+  // a finding in the body of an earlier Codex review has no thread to answer: the PR waits for Codex
+  expectState(outPr({}, stood, { author: CODEX_BOT, body: '![P1 Badge](https://img.shields.io/badge/P1-orange) x', commitId: 'C1', createdAt: '2026-12-18T09:00:00Z' }), 'pending', OUT);
 });
 
 // clear80#81 at 6960220: the one Codex review of 211 on record whose finding is in its own text, with no line comment.
 const textFinding = (extra = {}) => ({ kind: 'review', author: CODEX_BOT, commitId: 'C1', createdAt: '2026-12-18T09:00:00Z',
   body: '<!-- codex-code-review-finding:v1 -->\n\n### 💡 Codex Review\n\nhttps://github.com/haynesj1/clear80/blob/C1/scripts/ci/__pycache__/x.pyc#L1\n**<sub><sub>![P1 Badge](https://img.shields.io/badge/P1-orange?style=flat)</sub></sub>  Remove the committed Python bytecode**', ...extra });
-test('#52: a finding that is only in a Codex review\'s text blocks whatever the threads say; only Codex or review:override ends it', () => {
+test('#52: with a finding that is only in a Codex review\'s text the PR waits for Codex whatever the threads say; only Codex or review:override ends it', () => {
   const stood = standV(); const answered = [cFinding(1), cReply(1)];
-  const blocked = `${UNRESOLVED} — ${STOOD}`;
   const checked = { files: sensitivePr.files };
   const normal = { files: [f('.github/workflows/ci.yml')] };
   const approved = { labels: ['human-approved'], labelEvents: [label('2026-12-19T19:00:00Z')] };
@@ -2505,13 +2540,14 @@ test('#52: a finding that is only in a Codex review\'s text blocks whatever the 
   assert.equal(g.decide(outPr({ ...normal, ...approved }, stood, ...answered)).state, 'success');
   for (const text of [textFinding(), textFinding({ commitId: undefined }), textFinding({ kind: 'comment', commitId: undefined }), textFinding({ body: '![P3 Badge](https://img.shields.io/badge/P3-lightgrey) x' })]) {
     for (const threads of [[], answered]) {
-      expectState(outPr({}, stood, text, ...threads), 'failure', blocked);
-      expectState(outPr(checked, stood, text, ...threads, ...ruled), 'failure', blocked);
-      expectState(outPr({ ...normal, ...approved }, stood, text, ...threads), 'failure', blocked);
+      expectState(outPr({}, stood, text, ...threads), 'pending', OUT);
+      expectState(outPr(checked, stood, text, ...threads, ...ruled), 'pending', OUT);
+      expectState(outPr({ ...normal, ...approved }, stood, text, ...threads), 'pending', OUT);
+      expectState(outPr({}, standV('blocking'), text, ...threads), 'failure', `${UNRESOLVED} — ${STOOD}`);
     }
   }
   const over = { labels: ['review:override'], labelEvents: [label('2026-12-19T19:00:00Z', { label: 'review:override' })] };
-  expectState(outPr(over, stood, textFinding(), ...answered), 'success', `risk:agent; review findings overridden by owner — ${STOOD}`);
+  expectState(outPr(over, stood, textFinding(), ...answered), 'success', 'risk:agent; review findings overridden by owner'); // passed by the owner alone
   expectState(outPr({ feedback: [codex('H'), limitSaid(), stood, textFinding(), ...answered] }), 'success', 'risk:agent (agent-safe) and reviewed'); // Codex is back and read it
 });
 
@@ -2570,6 +2606,7 @@ test('#52: no reason, however long, pushes the note out of a status', () => {
         for (const check of [[], [checkV('H', 'pass')], [checkV('H', 'fail')], [checkV('H', 'unclear')]]) {
           for (const result of ['clear', 'blocking']) {
             const d = g.decide(outPr({ ...tier, ...labels }, standV(result), ...more, ...check));
+            if (d.description === OUT) { assert.ok(d.state === 'pending' && d.review === 'answered' && ['low', 'agent'].includes(d.risk)); continue; } // waits for Codex
             assert.ok(d.stoodIn && d.description.length <= 140 && d.description.includes(STOOD), `${d.description.length} ${d.description}`);
             seen.add(d.description);
           }
@@ -2583,7 +2620,7 @@ test('#52: no reason, however long, pushes the note out of a status', () => {
   // A carried approval's note follows it, and is what gives way, also when the base branch has a long name.
   for (const baseRef of ['main', `release/${'x'.repeat(90)}`]) {
     const c = carryIn({ baseRef });
-    const d = g.decide({ ...c, headRef: 'claude/7', feedback: [failedState(c.headSha), limitSaid(), standV('clear', { sha: c.headSha })] }).description;
+    const d = g.decide({ ...c, repo: 'clear80', headRef: 'claude/7', feedback: [failedState(c.headSha), limitSaid(), standV('clear', { sha: c.headSha })] }).description;
     assert.ok(d.length <= 140 && /^human-approved and reviewed \u2014 /.test(d) && d.includes(STOOD), d);
   }
 });

@@ -992,6 +992,10 @@ jobs:
               // A Claude review stands in while Codex is out of its allowance (portfolio-ops decision 0033; issue #52).
               // OFF SWITCH: false here makes no stand-in review count, for every repo, from the next gate run on.
               const STANDIN_REVIEWS = true;
+              // No stand-in counts in these repositories: the dispatcher starts none there and no audit reads their merges, so one found
+              // there was written by nobody it can name. A run that does not know its repository counts none either.
+              const NO_STANDIN_REPOS = new Set(['portfolio-gate']);
+              const standinRepo = (repo) => typeof repo === 'string' && repo !== '' && !NO_STANDIN_REPOS.has(repo.toLowerCase());
               const CODEX_LIMIT = 'You have reached your Codex usage limits for code reviews.';
               const STANDIN_NOTE = 'Claude review stood in for Codex';
               const CODEX_OUT_NOTE = 'Codex says its usage limit is reached';
@@ -1012,28 +1016,32 @@ jobs:
               }
 
               // The review step: { state, out, stoodIn }. `state` is reviewState's answer, except where it is `missing`, the branch is
-              // claude/, and Codex is out for this head: then the newest stand-in review of exactly this commit, written after Codex
-              // said so, decides. So a Codex state that is running or completed, review:blocking and other reviewers' findings all come
-              // first. The stand-in comes from the owner's account, like a check verdict, so an agent could write its own: see the
-              // README. Findings Codex raised on earlier commits are not the stand-in's to clear: Codex would have read them again. With
-              // threads there the state is `answered` (a ruling or the owner) or, when not all are answered, `blocking`. A finding that is
-              // only in the text of a Codex review or comment (a file outside the diff, say) has no thread, so nothing can answer it: it
-              // is `blocking` whatever the threads say, until Codex reviews again or the owner adds review:override.
+              // claude/, the repository takes stand-ins, and Codex is out for this head: then the stand-in reviews of exactly this commit
+              // decide. So a Codex state that is running or completed, review:blocking and other reviewers' findings all come first.
+              // - Any `blocking` one holds until a new commit, Codex's own review of this one, or the owner's review:override, as for a
+              //   codex/ PR (secondReview): two sessions can review one commit, and a later `clear` does not answer what the other found.
+              // - Otherwise the newest one written after Codex said it is out has to be `clear`.
+              // The stand-in comes from the owner's account, like a check verdict, so an agent could write its own: see the README.
+              // Findings Codex raised on earlier commits are not the stand-in's to clear: Codex would have read them again. With threads
+              // there the state is `answered` (a ruling or the owner; decide() makes risk:low and risk:agent wait for Codex) or, when not
+              // all are answered, `blocking`. A finding that is only in the text of a Codex review or comment (a file outside the diff,
+              // say) has no thread, so nothing can answer it and no fix session would find it: the PR waits for Codex as if there were no
+              // stand-in, whatever the threads say. The owner's review:override still passes it.
               function headReview(input, { standins = STANDIN_REVIEWS } = {}) {
                 const state = reviewState(input);
                 const at = codexOutAt(input);
                 const out = at !== null;
                 const waits = { state, out, stoodIn: false };
-                if (!standins || !out || state !== 'missing' || !/^claude\//.test(input.headRef || '')) return waits;
+                if (!standins || !out || state !== 'missing' || !/^claude\//.test(input.headRef || '') || !standinRepo(input.repo)) return waits;
                 if (input.feedback.some((x) => x.author !== CODEX_BOT && verdictFor(x, input.headSha) === 'pending')) return waits;
-                const result = newestVerdict(verdictMarkers(input, 'standin').filter((v) => v.at > at))?.result;
-                if (result === 'blocking') return { state: 'blocking', out, stoodIn: true };
-                if (result !== 'clear') return waits;
+                const said = verdictMarkers(input, 'standin');
+                if (said.some((v) => v.result === 'blocking')) return { state: 'blocking', out, stoodIn: true };
+                if (newestVerdict(said.filter((v) => v.at > at))?.result !== 'clear') return waits;
                 const codex = input.feedback.filter((x) => x.author === CODEX_BOT);
                 const inThreads = codex.some((x) => Number.isInteger(x.id));
                 const inText = codex.some((x) => !Number.isInteger(x.id) && ANY_PRIORITY.test(x.body || ''));
-                const earlier = inText ? 'blocking' : !inThreads ? 'clear' : codexFindingsAnswered(input) ? 'answered' : 'blocking';
-                return { state: earlier, out, stoodIn: true };
+                if (inText) return waits;
+                return { state: !inThreads ? 'clear' : codexFindingsAnswered(input) ? 'answered' : 'blocking', out, stoodIn: true };
               }
 
               // Approval: the latest `labeled` event for human-approved must be by the
@@ -1243,6 +1251,9 @@ jobs:
                 const review = overridden ? 'clear' : raw;
                 const answered = review === 'answered';
                 const waitsForOwner = risk === 'normal' || risk === 'checked';
+                // A stand-in passed the head and every earlier Codex finding is answered: in risk:low and risk:agent only Codex can say that
+                // the answers hold (no ruling, no approval), so the PR waits for it. Not a failure: there is nothing to fix.
+                const waitsForCodex = answered && stoodIn && !waitsForOwner;
                 const settled = answered && covers && waitsForOwner;
                 // An approval of this head, or one carried from an earlier head over updates from the base (S2).
                 const carried = humanApproved(input) ? null : carriedApproval(input);
@@ -1261,11 +1272,11 @@ jobs:
                 let state; let description;
                 if (input.draft) { state = 'pending'; description = 'Draft PR'; }
                 // Answered findings never let a PR merge without the owner: for risk:low and
-                // risk:agent they block exactly as unresolved findings do.
-                else if (review === 'blocking' || (answered && !waitsForOwner)) { state = 'failure'; description = withReason('Reviewer has unresolved findings on this commit (or review:blocking)', null, stood); }
+                // risk:agent they block exactly as unresolved findings do (or wait for Codex, when it is out).
+                else if (review === 'blocking' || (answered && !waitsForOwner && !waitsForCodex)) { state = 'failure'; description = withReason('Reviewer has unresolved findings on this commit (or review:blocking)', null, stood); }
                 // A `stands` ruling for this commit fails it, in every tier, until a new commit.
                 else if (ruling?.result === 'stands') { state = 'failure'; description = 'Ruling for this commit: a reviewer finding stands'; }
-                else if (review === 'missing') { state = 'pending'; description = withReason('Waiting for a completed review of this commit', codexOut ? CODEX_OUT_NOTE : null); }
+                else if (review === 'missing' || waitsForCodex) { state = 'pending'; description = withReason('Waiting for a completed review of this commit', codexOut ? CODEX_OUT_NOTE : null); }
                 else if (second === 'blocking' && !overridden2) { state = 'failure'; description = 'Claude review of this Codex PR found P0/P1 issues'; }
                 // The owner's own approval of this commit stands in for a missing Claude review.
                 // Only a direct approval of this commit, never a carried one (S2 does not extend this).
@@ -1295,7 +1306,7 @@ jobs:
                 return { risk, reasons, agentWhy, review, stoodIn, codexOut, secondReview: second, overridden, approved, carried, check, ruling: ruling?.result ?? null, settled, state, description };
               }
 
-              module.exports = { scriptsOnlyManifest, manifestReadPlan, specPathOf, specApproved, touchesPivotal, fixedListMark, fixedListItems, FIXED_LIST_BODY_MAX, needsLabelHistory, FIXED_LIST_LABEL, FIXED_LIST_LABEL_SINCE, labelledSinceCutOver, isFixedListLabel, checkVerdict, rulingVerdict, rulingCovers, markerLine, VERDICT_MARKERS, CHECKABLE_REASONS, approvedListError, approvedCopyPlan, approvedCopy, decodeContent, copyHash, ACTIONS_BOT, codexFindingsAnswered, codexFailedOn, codexOutAt, headReview, STANDIN_REVIEWS, CODEX_LIMIT, STANDIN_NOTE, CODEX_OUT_NOTE, secondReview, pathsOf, countTestLines, countPrTestLines, REMOVED_TEST_LINE, parseOpsPolicy, globToRegExp, linkedIssue, agentSafe, classify, classifyFile, isPatchBump, verdictFor, reviewState, humanApproved, reviewOverridden, approvalEvent, updateChain, carryCandidate, patchDiff, diffHeaders, headDiff, carriedApproval, UNREADABLE, carriedNote, decide };
+              module.exports = { scriptsOnlyManifest, manifestReadPlan, specPathOf, specApproved, touchesPivotal, fixedListMark, fixedListItems, FIXED_LIST_BODY_MAX, needsLabelHistory, FIXED_LIST_LABEL, FIXED_LIST_LABEL_SINCE, labelledSinceCutOver, isFixedListLabel, checkVerdict, rulingVerdict, rulingCovers, markerLine, VERDICT_MARKERS, CHECKABLE_REASONS, approvedListError, approvedCopyPlan, approvedCopy, decodeContent, copyHash, ACTIONS_BOT, codexFindingsAnswered, codexFailedOn, codexOutAt, headReview, STANDIN_REVIEWS, NO_STANDIN_REPOS, CODEX_LIMIT, STANDIN_NOTE, CODEX_OUT_NOTE, secondReview, pathsOf, countTestLines, countPrTestLines, REMOVED_TEST_LINE, parseOpsPolicy, globToRegExp, linkedIssue, agentSafe, classify, classifyFile, isPatchBump, verdictFor, reviewState, humanApproved, reviewOverridden, approvalEvent, updateChain, carryCandidate, patchDiff, diffHeaders, headDiff, carriedApproval, UNREADABLE, carriedNote, decide };
 
               return module.exports; })();
             // Approved copies (issue #19): embedded from gate/approved-copies.json at build time.
@@ -1440,6 +1451,7 @@ jobs:
                 title: pr.title,
                 draft: pr.draft,
                 owner: context.repo.owner,
+                repo: context.repo.repo,
                 labels: pr.labels.map((l) => l.name),
                 files: files.map((f) => ({ filename: f.filename, previous_filename: f.previous_filename, status: f.status, patch: f.patch || '', additions: f.additions, deletions: f.deletions })),
                 commitAuthors: commits.map((c) => c.author?.login || c.commit?.author?.name || ''),

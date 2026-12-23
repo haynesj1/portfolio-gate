@@ -115,23 +115,25 @@ The gate ignores verdicts that the owner's account writes on its own review (`re
 
 ## While Codex is out, a Claude review can stand in
 
-portfolio-ops decision 0033; issue #52. When Codex's allowance is used up it reviews nothing, so no agent PR could pass until it resets. On a `claude/` branch, and there only, a review by a separate Claude session passes the review step in its place when both of these hold:
+portfolio-ops decision 0033; issue #52. When Codex's allowance is used up it reviews nothing, so no agent PR could pass until it resets. On a `claude/` branch, and there only, a review by a separate Claude session passes the review step in its place when all of these hold:
 
 1. **Codex itself says it is out, for this commit.** Its own state for the head commit is `failed`, it raised nothing on that commit, and its comment that starts "You have reached your Codex usage limits for code reviews." was made after the head arrived and never edited. Codex sets the state and posts the comment within seconds of each other (all 9 cases on record), and only the state names the commit. "Arrived" is the time an approval is held to: the first pr-gate run GitHub recorded for this PR and commit, or the latest force push if that is later. A commit's own date is not used, because its author writes it.
-2. **The newest stand-in review of exactly that commit says `clear`.** It is a PR conversation comment by the owner's account or `github-actions[bot]`, written after Codex's comment, and its first line is the marker, alone, under the same rules as a check verdict:
+2. **No stand-in review of that commit says `blocking`.** One that does holds until a new commit, Codex's own review of this one, or the owner's `review:override`, whatever another stand-in says: two sessions can review one commit, and a later `clear` does not answer what the other found.
+3. **The newest stand-in review of exactly that commit says `clear`.** It is a PR conversation comment by the owner's account or `github-actions[bot]`, written after Codex's comment, and its first line is the marker, alone, under the same rules as a check verdict:
 
 ```html
 <!-- standin-review-verdict:v1 {"commit_sha":"<head sha>","result":"clear"|"blocking"} -->
 ```
 
-`blocking` fails the PR like any reviewer's finding. The newest one wins; two that disagree at the same time count as none. A new commit needs all of it again.
+A new commit needs all of it again.
 
 What it never does:
 - **Win over Codex.** Any other state of Codex's for the head (running, or completed with or without findings) decides, whenever it comes, so a review Codex starts later takes over from the stand-in.
-- **Clear Codex's earlier findings.** Codex would have read them again. With any on the PR the stand-in counts as answered findings do (see above), or as unresolved ones when not every thread is answered (a reply counts; the gate cannot see that a thread was resolved). A finding that is only in the text of a Codex review, with no thread, cannot be answered: the PR stays blocked until Codex is back and reviews it, or the owner adds `review:override` on that commit.
+- **Clear Codex's earlier findings.** Codex would have read them again. While one is not answered, the PR fails as it does today (a reply counts; the gate cannot see that a thread was resolved). When all are answered, `risk:checked` and `risk:normal` PRs go on as answered findings do (see above), and `risk:low` and `risk:agent` ones wait for Codex. A finding that is only in the text of a Codex review has no thread to answer in, so that PR waits for Codex in every tier. The owner's `review:override` on that commit ends either wait.
 - **Replace anything else.** `review:blocking` and other reviewers' findings come first, a `risk:checked` PR still needs its check, a `risk:normal` PR still needs `human-approved`, and `codex/` and other branches still need Codex.
+- **Count in portfolio-gate itself.** Nothing starts such a review there and no audit reads its merges, so one could only be a session's review of its own change (`NO_STANDIN_REPOS` in `gate/gate.js`).
 
-Every status that rests on one says `Claude review stood in for Codex`, and the job summary says it too, so each such merge can be found. While a PR waits for one the status reads `Waiting for a completed review of this commit — Codex says its usage limit is reached`.
+Every status that rests on one says `Claude review stood in for Codex`, and the job summary says it too, so each such merge can be found. While a PR waits for one, or for Codex itself, the status reads `Waiting for a completed review of this commit — Codex says its usage limit is reached`.
 
 A failed Codex review is no finding, on any branch: Codex writes `has_unresolved_findings: true` into that state although it read nothing. It reads as waiting for a review, not as blocked. The owner's `review:override` on that commit still passes it.
 
