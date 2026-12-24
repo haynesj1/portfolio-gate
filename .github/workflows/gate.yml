@@ -1213,7 +1213,7 @@ jobs:
               // A PR that is exactly what he saved needs no human-approved: he typed and saved it himself. Only that site has the private
               // half of the key. Here are the public halves, each 64 hex digits.
               // OFF SWITCH: an empty list. Then no PR passes this way, and nothing more is read.
-              const EDIT_KEYS = [];
+              const EDIT_KEYS = ['a1fe5c6fa26d1c20f27e1bfe84abd9fb6b91a540fa1538ca8b10e8f7b3b99373'];
               const VISION_FILES = ['docs/vision.json', 'docs/vision.md'];
               // The branch the Mac puts such a change on: VISION.BRANCH in portfolio-ops, lib/edit-lanes.js.
               const VISION_BRANCH = /^vision-edit\/(?=.{8,60}$)[a-z0-9]+(?:-[a-z0-9]+)*$/;

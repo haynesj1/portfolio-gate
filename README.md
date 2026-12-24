@@ -238,7 +238,7 @@ The files are read only when all else holds, so no other PR costs a read: the ti
 
 **The keys** are public halves, 64 hex digits each, in the list `EDIT_KEYS` in `gate/gate.js`. `scripts/make-edit-key.js` in portfolio-ops, which only the owner runs, prints one; the private half goes straight to the dashboard's site. Two may stand there while a new one takes the place of the old one.
 
-**Off switch:** an empty list (`const EDIT_KEYS = [];`). Then no PR passes this way, and nothing more is read. That is how it stands until the first key is added.
+**Off switch:** an empty list (`const EDIT_KEYS = [];`). Then no PR passes this way, and nothing more is read. The first key was added on 24 December 2026.
 
 **Residual risk.** Whoever holds the private half, or can save in the dashboard as the owner, can change a vision without him: the reviewer still reads it, and nothing but those two files can be changed. Until it is 7 days old, a signature fits as long as the two files on the default branch read as they did before the change: after an undo, after its PR was closed without merging, and for a first wording alone that he replaced before the merge. Somebody who can push to the repo and acts with the owner's GitHub identity, which agents have, could then bring that change in, in his own words. Without his identity it takes a PR that he opened: pushing an earlier signed commit to its branch, or opening it again. And as with `human-approved`, a pass is not taken back when the default branch moves after the re-check.
 
