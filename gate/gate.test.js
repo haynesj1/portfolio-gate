@@ -2681,11 +2681,12 @@ const line54 = (from, to, at, { key = SITE54, repo = 'haynesj1/app' } = {}) => {
 };
 const NOW54 = Date.parse('2026-12-23T12:00:00Z'); const DAY54 = 864e5;
 const at54 = (ms) => new Date(ms).toISOString();
+const BRANCH54 = 'vision-edit/0f3c9a7e-1b2d-4c5e-8f90-000000000001'; // as the Mac names it, after the edit's id
 // words: the vision before, and after each change in turn. more: what differs in `signed`; rest: in the PR.
 const pr54 = (words = ['A', 'B'], more = {}, rest = {}) => {
   const v = words.map(two54);
-  return { ...base, repo: 'app', headRef: 'vision-edit/x', files: [f('docs/vision.json'), f('docs/vision.md')], signed: {
-    lines: v.slice(1).map((to, k) => line54(v[k], to, at54(NOW54 - (60 - k) * 60e3))), baseRef: 'main', defaultBranch: 'main', now: NOW54,
+  return { ...base, repo: 'app', headRef: BRANCH54, files: [f('docs/vision.json'), f('docs/vision.md')], signed: {
+    lines: v.slice(1).map((to, k) => line54(v[k], to, at54(NOW54 - (60 - k) * 60e3))), baseRef: 'main', defaultBranch: 'main', headRepo: `${OWNER}/app`, now: NOW54,
     at: { tip: tree54(v[0]), fork: tree54(v[0]), head: tree54(v.at(-1)) }, ...more }, ...rest };
 };
 const PASS54 = "risk:normal: signed by Jordan's dashboard, and reviewed";
@@ -2729,7 +2730,7 @@ test('#54: each point that must hold, broken: judged as today, and the reason is
     ...[['a line end of Windows', `${good}\r`], ['another version', good.replace(' v1 ', ' v2 ')], ['capitals', good.replace(/[0-9a-f]{128}$/, (h) => h.toUpperCase())], ['two spaces', good.replace(' v1 ', ' v1  ')], ['cut short', good.slice(0, -2)], ['more after it', `${good} x`], ['a time without its thousandths', line54(A, B, '2026-12-23T11:00:00Z')], ['a day there is not', line54(A, B, '2026-13-45T11:00:00.000Z')], ['nothing', 'Dashboard signature:']]
       .flatMap(([name, bad]) => [[name, pr54(['A', 'B'], lines(bad)), /signature 1 is not in the dashboard's form/], [`${name}, second`, pr54(['A', 'B'], lines(good, bad)), /signature 2 is not in the dashboard's form/]]),
     // 3. a key of the gate, and this repo
-    ['another key', pr54(['A', 'B'], lines(line54(A, B, t(60), { key: OLD54 }))), /does not hold/], ['another repo', pr54(['A', 'B'], lines(line54(A, B, t(60), { repo: 'haynesj1/other' }))), /does not hold/], ['another owner', pr54(['A', 'B'], lines(line54(A, B, t(60), { repo: 'someone/app' }))), /does not hold/], ['the run is of another repo', pr54(['A', 'B'], {}, { repo: 'other' }), /does not hold/],
+    ['another key', pr54(['A', 'B'], lines(line54(A, B, t(60), { key: OLD54 }))), /does not hold/], ['another repo', pr54(['A', 'B'], lines(line54(A, B, t(60), { repo: 'haynesj1/other' }))), /does not hold/], ['another owner', pr54(['A', 'B'], lines(line54(A, B, t(60), { repo: 'someone/app' }))), /does not hold/], ['the run is of another repo', pr54(['A', 'B'], { headRepo: `${OWNER}/other` }, { repo: 'other' }), /does not hold/],
     ['another time in the line', pr54(['A', 'B'], lines(good.replace(t(60), t(50)))), /does not hold/], ['the files after it exchanged', pr54(['A', 'X'], lines(good.replace(print54(B), print54(X)))), /does not hold/], ['the second of two', pr54(['A', 'B', 'C'], lines(good, line54(B, C, t(59), { key: OLD54 }))), /signature 2 does not hold/],
     // 4. one follows on from the other, from the default branch to the head
     ['it starts from another vision', pr54(['A', 'C'], lines(next)), /signature 1 does not start from the vision/], ['one in the middle is missing', pr54(['A', 'X'], lines(good, line54(C, X, t(58)))), /signature 2 does not start/], ['the same one twice', pr54(['A', 'B'], lines(good, good)), /signature 2 does not start/],
@@ -2741,16 +2742,20 @@ test('#54: each point that must hold, broken: judged as today, and the reason is
     ['one is not there', (() => { const p = pr54(); p.signed.at.tip.md = null; return p; })(), /not ordinary files/], ['a commit is not there', pr54(['A', 'B'], { at: { tip: tree54(A), fork: null, head: tree54(B) } }), /not ordinary files/], ['nothing was read', pr54(['A', 'B'], { at: null }), /could not be read/],
     // 7. the times
     ['too old', pr54(['A', 'B'], lines(line54(A, B, at54(NOW54 - 7 * DAY54 - 1)))), /signature 1 is more than 7 days old/], ['still to come', pr54(['A', 'B'], lines(line54(A, B, at54(NOW54 + 300001)))), /still to come/], ['older than the one above it', pr54(['A', 'B', 'C'], lines(good, line54(B, C, t(61)))), /signature 2 is older/], ['no clock', pr54(['A', 'B'], { now: undefined }), /days old/],
-    // 8. the review, a ruling, a draft, the fixed list
+    // 8. the owner's own PR, from a branch of this repo with the name the Mac gives it
+    ['another author, from a fork', pr54(['A', 'B'], { headRepo: 'someone/app' }, { author: 'someone' }), /not opened by the owner/], ['another author, on a branch of this repo', pr54(['A', 'B'], {}, { author: 'someone' }), /not opened by the owner/], ['nobody', pr54(['A', 'B'], {}, { author: undefined }), /not opened by the owner/],
+    ['the owner, from a fork', pr54(['A', 'B'], { headRepo: 'someone/app' }), /not in this repo/], ['the owner, from another repo of his', pr54(['A', 'B'], { headRepo: `${OWNER}/app-2` }), /not in this repo/], ['the fork is gone', pr54(['A', 'B'], { headRepo: undefined }), /not in this repo/], ['the fork is null', pr54(['A', 'B'], { headRepo: null }), /not in this repo/],
+    ...['claude/54', 'main', 'ideas/0f3c9a7e-1b2d-4c5e-8f90-000000000001', 'vision-edit', 'vision-edit/', 'vision-edit/short', `vision-edit/${'a'.repeat(61)}`, `x/${BRANCH54}`, `x${BRANCH54}`, `${BRANCH54}/2`, `${BRANCH54}-`, `${BRANCH54}\n`, BRANCH54.toUpperCase(), 'vision-edit/a--bcdefgh', 'vision-edits/0f3c9a7e', undefined, null].map((headRef) => [`the owner, on the branch ${JSON.stringify(headRef)}`, pr54(['A', 'B'], {}, { headRef }), /not one for a change/]),
+    // 9. the review, a ruling, a draft, the fixed list
     ['no review yet', feedback(), /review of this commit/], ['a review of another commit', feedback(codex('G')), /review of this commit/], ['a review that runs', feedback(codex('H', false, 'running')), /review of this commit/], ['a finding', feedback(codex('H', true)), /review of this commit/], ['review:blocking', pr54(['A', 'B'], {}, { labels: ['review:blocking'] }), /review of this commit/],
-    ['a finding that the owner overruled', pr54(['A', 'B'], {}, { feedback: [codex('H', true)], labels: ['review:override'], labelEvents: [label('2026-12-23T11:00:00Z', { label: 'review:override' })] }), /review of this commit/], ['a codex/ PR without its second review', pr54(['A', 'B'], {}, { headRef: 'codex/7' }), /review of this commit/],
+    ['a finding that the owner overruled', pr54(['A', 'B'], {}, { feedback: [codex('H', true)], labels: ['review:override'], labelEvents: [label('2026-12-23T11:00:00Z', { label: 'review:override' })] }), /review of this commit/], ['a codex/ PR', pr54(['A', 'B'], {}, { headRef: 'codex/7' }), /not one for a change/],
     ['a ruling that a finding stands', feedback(codex('H'), ruling('stands')), /finding stands/], ['a draft', pr54(['A', 'B'], {}, { draft: true }), /draft/],
     ['an issue on the fixed list', pr54(['A', 'B'], {}, { fixedListIssue: { number: 7, read: true, labels: ['pivotal'], body: '' } }), /fixed list/], ['an issue that could not be read', pr54(['A', 'B'], {}, { fixedListIssue: { number: 7, read: false } }), /fixed list/],
   ];
   for (const [name, input, why] of cases) { const d = asToday54(input, why, name); if (input.files.length) assert.notEqual(d.state, 'success', name); }
   // Those that only the signature decides wait with the very words of today, and what is just inside a limit passes.
   assert.equal(say54(cases.find(([n]) => n === 'too old')[1])[2], WAITS54);
-  for (const [name, input] of [['7 days', pr54(['A', 'B'], lines(line54(A, B, at54(NOW54 - 7 * DAY54))))], ['5 minutes ahead', pr54(['A', 'B'], lines(line54(A, B, at54(NOW54 + 300000))))], ['two in one moment', pr54(['A', 'B', 'C'], lines(good, line54(B, C, t(60))))], ['a ruling that none stands', feedback(codex('H'), ruling('none-stand'))], ['an issue without a mark', pr54(['A', 'B'], {}, { fixedListIssue: { number: 7, read: true, labels: [], body: '', pivotalEver: false } })]]) assert.equal(say54(input)[2], PASS54, name);
+  for (const [name, input] of [['7 days', pr54(['A', 'B'], lines(line54(A, B, at54(NOW54 - 7 * DAY54))))], ['5 minutes ahead', pr54(['A', 'B'], lines(line54(A, B, at54(NOW54 + 300000))))], ['two in one moment', pr54(['A', 'B', 'C'], lines(good, line54(B, C, t(60))))], ['a ruling that none stands', feedback(codex('H'), ruling('none-stand'))], ['the shortest name of a branch', pr54(['A', 'B'], {}, { headRef: 'vision-edit/0f3c9a7e' })], ['the longest', pr54(['A', 'B'], {}, { headRef: `vision-edit/${'a'.repeat(60)}` })], ['an issue without a mark', pr54(['A', 'B'], {}, { fixedListIssue: { number: 7, read: true, labels: [], body: '', pivotalEver: false } })]]) assert.equal(say54(input)[2], PASS54, name);
 });
 
 test('#54: after an undo his first signature fits again: it passes on day 1, and waits on day 8', () => {
@@ -2781,6 +2786,6 @@ test('#54: the fixed example, made by portfolio-ops\'s own code: both repos mean
   // Another number here means that this file is no longer the one in portfolio-ops (lib/fixtures/): change both, or neither.
   assert.equal(sum54('sha256', text), 'bc461e052ec65d556d9303015ecc060cec0769fa497a99b774c0a0bbe5314b5d');
   const x = JSON.parse(text); const tree = (t) => tree54({ json: t['docs/vision.json'], md: t['docs/vision.md'] }); const [owner, repo] = x.repo.split('/');
-  const input = { ...pr54(), owner, repo, signed: { lines: [`Dashboard signature: ${x.signature}`], baseRef: 'main', defaultBranch: 'main', now: Date.parse(x.edit.at) + 60e3, at: { tip: tree(x.before), fork: tree(x.before), head: tree(x.after) } } };
+  const input = { ...pr54(), owner, repo, signed: { lines: [`Dashboard signature: ${x.signature}`], baseRef: 'main', defaultBranch: 'main', headRepo: x.repo, now: Date.parse(x.edit.at) + 60e3, at: { tip: tree(x.before), fork: tree(x.before), head: tree(x.after) } } };
   assert.equal(say54(input, [x.public])[2], PASS54); asToday54(input, /does not hold/, 'with another key');
 });

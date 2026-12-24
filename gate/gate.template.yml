@@ -166,8 +166,8 @@ __GATE_JS__
               }
               // Changes the owner saved in his dashboard (issue #54). The files are read last, and only when all else holds.
               const names = files.map((f) => ({ filename: f.filename, previous_filename: f.previous_filename, status: f.status }));
-              const signed = { lines: gate.signedLines(commits.map((c) => c.commit?.message)), baseRef: pr.base?.ref, defaultBranch: pr.base?.repo?.default_branch, now: Date.now(), at: null };
-              if (gate.signedEdits({ signed, files: names, owner, repo })?.unread) signed.at = await readVision(signed.defaultBranch, headSha);
+              const signed = { lines: gate.signedLines(commits.map((c) => c.commit?.message)), baseRef: pr.base?.ref, defaultBranch: pr.base?.repo?.default_branch, headRepo: pr.head?.repo?.full_name, now: Date.now(), at: null };
+              if (gate.signedEdits({ signed, files: names, author: pr.user.login, headRef: pr.head.ref, owner, repo })?.unread) signed.at = await readVision(signed.defaultBranch, headSha);
               const input = {
                 author: pr.user.login,
                 headRef: pr.head.ref,

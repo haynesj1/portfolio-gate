@@ -1234,11 +1234,11 @@ const TIP54 = 'a'.repeat(40); const FORK54 = 'b'.repeat(40); const HEAD54 = 'c'.
 const VISION54 = ['docs/vision.json', 'docs/vision.md'].map((filename) => ({ filename, status: 'modified', patch: '+x', additions: 1, deletions: 1 }));
 const WAITS54 = 'risk:normal: waiting for human-approved — protected path docs/vision.json';
 // GitHub with the vision at each commit. `asked`: the variables of each query. `tips`: the default branch at each read, the last one from then on.
-function signed54(t, { message = `Change the purpose\n\nDashboard edit: {}\n${line54(A54, B54, NOW54 - 60e3)}`, files = VISION54, tips = [TIP54], at = {}, mode = 0o100644, branch = 'main', graphql, ...more } = {}) {
+function signed54(t, { message = `Change the purpose\n\nDashboard edit: {}\n${line54(A54, B54, NOW54 - 60e3)}`, files = VISION54, tips = [TIP54], at = {}, mode = 0o100644, branch = 'main', graphql, author = OWNER, headRepo = { full_name: `${OWNER}/clear80` }, ...more } = {}) {
   t.mock.timers.reset(); t.mock.timers.enable({ apis: ['Date'], now: NOW54 });
   const texts = { [TIP54]: A54, [FORK54]: A54, [HEAD54]: B54, [MOVED54]: X54, ...at }; const asked = []; const queries = []; let reads = 0;
-  const h = harness({ headSha: HEAD54, repoName: 'clear80', files, comments: [codexComment(HEAD54)], mergeBase: FORK54, baseRef: branch, headRef: 'vision-edit/x', commits: [{ sha: HEAD54, author: { login: OWNER }, commit: { message } }], ...more });
-  const { get } = h.github.rest.pulls; h.github.rest.pulls.get = async (a) => { const r = await get(a); r.data.base.repo.default_branch = branch; return r; };
+  const h = harness({ headSha: HEAD54, repoName: 'clear80', files, comments: [codexComment(HEAD54)], mergeBase: FORK54, baseRef: branch, headRef: 'vision-edit/0f3c9a7e-1b2d-4c5e-8f90-000000000001', commits: [{ sha: HEAD54, author: { login: OWNER }, commit: { message } }], ...more });
+  const { get } = h.github.rest.pulls; h.github.rest.pulls.get = async (a) => { const r = await get(a); r.data.base.repo.default_branch = branch; r.data.user.login = author; r.data.head.repo = headRepo; return r; };
   h.github.rest.git.getRef = async ({ ref }) => { h.refReads.push(ref); const sha = tips[Math.min(reads, tips.length - 1)]; reads += 1; if (!sha) throw Object.assign(new Error('nf'), { status: 500 }); return { data: { object: { sha } } }; };
   const entry = (text) => ({ mode, oid: sum54('sha1', `blob ${Buffer.byteLength(text)}\0${text}`), object: { text } });
   h.github.graphql = graphql ?? (async (query, { owner, repo, ...oids }) => { queries.push(query); asked.push({ owner, repo, ...oids }); return { repository: Object.fromEntries(Object.entries(oids).map(([k, oid]) => [k, { json: entry(texts[oid].json), md: entry(texts[oid].md) }])) }; });
@@ -1258,6 +1258,9 @@ test('workflow: without a key, without a signature or with another file nothing 
   for (const [name, more, built, says] of [
     ['no key', {}, new AsyncFunction('github', 'context', 'core', 'require', body.join('\n').replace(LIST54, 'const EDIT_KEYS = [];')), /has no key/], ['no signature', { message: 'Change the purpose' }, keyed54, null], ['no message', { commits: [{ author: { login: OWNER } }] }, keyed54, null],
     ['another file too', { files: [...VISION54, { filename: 'docs/ideas.json', status: 'modified', patch: '+x', additions: 1 }] }, keyed54, /does more/], ['another base branch', { baseRef: 'develop' }, keyed54, null], ['a line that was changed', { message: line54(A54, B54, NOW54 - 60e3).replace(/.$/, (c) => (c === '0' ? '1' : '0')) }, keyed54, /does not hold/], ['too old', { message: line54(A54, B54, NOW54 - 8 * 864e5) }, keyed54, /days old/],
+    // Anybody can read a signature in a public repo and open a PR from a fork with it.
+    ['another author, from a fork', { author: 'someone', headRepo: { full_name: 'someone/clear80' } }, keyed54, /not opened by the owner/], ['another author, on a branch of this repo', { author: 'someone' }, keyed54, /not opened by the owner/],
+    ['the owner, from a fork', { headRepo: { full_name: `${OWNER}/clear80-1` } }, keyed54, /not in this repo/], ['the head repo is gone', { headRepo: null }, keyed54, /not in this repo/], ['the owner, on another branch', { headRef: 'feature/vision' }, keyed54, /not one for a change/],
   ]) {
     const h = signed54(t, more); if (name === 'another base branch') { const { get } = h.github.rest.pulls; h.github.rest.pulls.get = async (a) => { const r = await get(a); r.data.base.repo.default_branch = 'main'; return r; }; }
     await h.run(built); assert.deepEqual([h.gate().state, h.gate().description, h.asked, h.refReads, h.compares], ['pending', WAITS54, [], [], []], name);

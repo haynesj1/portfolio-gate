@@ -1215,6 +1215,8 @@ jobs:
               // OFF SWITCH: an empty list. Then no PR passes this way, and nothing more is read.
               const EDIT_KEYS = [];
               const VISION_FILES = ['docs/vision.json', 'docs/vision.md'];
+              // The branch the Mac puts such a change on: VISION.BRANCH in portfolio-ops, lib/edit-lanes.js.
+              const VISION_BRANCH = /^vision-edit\/(?=.{8,60}$)[a-z0-9]+(?:-[a-z0-9]+)*$/;
               // v1 <time> <SHA-256 of the two files before> <and after> <Ed25519 signature>
               const SIGNED = /^Dashboard signature: v1 (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z) ([0-9a-f]{64} [0-9a-f]{64}) ([0-9a-f]{64} [0-9a-f]{64}) ([0-9a-f]{128})$/;
               const signedLines = (messages) => messages.flatMap((m) => String(m || '').split('\n')).filter((l) => l.startsWith('Dashboard signature:'));
@@ -1230,16 +1232,21 @@ jobs:
                 return prints.includes(null) ? null : prints.join(' ');
               }
 
-              // signed: { lines, baseRef, defaultBranch, now, at }. at: the two files at the default branch's tip, where the PR branched off
-              // and at the head ({ tip, fork, head }), or null when not read. owner and repo: the run's own, never the PR's.
+              // signed: { lines, baseRef, defaultBranch, headRepo, now, at }. at: the two files at the default branch's tip, where the PR
+              // branched off and at the head ({ tip, fork, head }), or null when not read. headRepo: the full name of the repo the PR's
+              // branch is in, nothing when that is gone. owner and repo: the run's own, never the PR's.
               // -> null: no such line. { ok: true, count }: the PR is exactly what he saved. { ok: false, why }: judged as without a line;
               // `unread` when only the files are missing, which is when the workflow reads them.
-              function signedEdits({ signed, files, owner, repo }, keys = EDIT_KEYS) {
+              function signedEdits({ signed, files, author, headRef, owner, repo }, keys = EDIT_KEYS) {
                 if (!signed?.lines?.length) return null;
                 const no = (why, more) => ({ ok: false, why, ...more });
                 try {
                   const { lines, now, at: read } = signed;
                   if (!keys.length) return no('the gate has no key to check it with');
+                  // A signature can be read by all who can read the repo, so only the PR the Mac itself opens may use one.
+                  if (author !== owner) return no('the PR was not opened by the owner');
+                  if (signed.headRepo !== `${owner}/${repo}`) return no("the PR's branch is not in this repo");
+                  if (!VISION_BRANCH.test(headRef)) return no("the PR's branch is not one for a change saved in the dashboard");
                   if (!signed.defaultBranch || signed.baseRef !== signed.defaultBranch) return no('the PR does not go into the default branch');
                   if (!files.some((f) => f.filename === VISION_FILES[0]) || !files.every((f) => VISION_FILES.includes(f.filename) && f.status === 'modified' && !f.previous_filename)) return no('the PR does more than change the text of docs/vision.json and docs/vision.md');
                   if (lines.length > 300) return no('there are more than 300 signatures');
@@ -1516,8 +1523,8 @@ jobs:
               }
               // Changes the owner saved in his dashboard (issue #54). The files are read last, and only when all else holds.
               const names = files.map((f) => ({ filename: f.filename, previous_filename: f.previous_filename, status: f.status }));
-              const signed = { lines: gate.signedLines(commits.map((c) => c.commit?.message)), baseRef: pr.base?.ref, defaultBranch: pr.base?.repo?.default_branch, now: Date.now(), at: null };
-              if (gate.signedEdits({ signed, files: names, owner, repo })?.unread) signed.at = await readVision(signed.defaultBranch, headSha);
+              const signed = { lines: gate.signedLines(commits.map((c) => c.commit?.message)), baseRef: pr.base?.ref, defaultBranch: pr.base?.repo?.default_branch, headRepo: pr.head?.repo?.full_name, now: Date.now(), at: null };
+              if (gate.signedEdits({ signed, files: names, author: pr.user.login, headRef: pr.head.ref, owner, repo })?.unread) signed.at = await readVision(signed.defaultBranch, headSha);
               const input = {
                 author: pr.user.login,
                 headRef: pr.head.ref,

@@ -229,7 +229,8 @@ The owner can change an app's vision in his own dashboard. Its site checks his s
 5. **The default branch has not moved on:** the two files there are the same now as where the PR branched off.
 6. **Ordinary files.** At all three commits both are files with mode 100644 whose text gives git's own id. So a link, or a text that was cut off, never counts.
 7. **The time.** None is more than 7 days old, more than 5 minutes ahead, or before the one above it.
-8. **Everything else as always:** the review of the head commit is complete and clear (not overruled), no ruling says that a finding stands, it is no draft, and its linked issue, if any, is not marked for the fixed list.
+8. **The Mac's own pull request:** opened by the owner's account, from a branch `vision-edit/<id>` of this same repo. So never from a fork, and a head repo that is gone counts as one.
+9. **Everything else as always:** the review of the head commit is complete and clear (not overruled), no ruling says that a finding stands, it is no draft, and its linked issue, if any, is not marked for the fixed list.
 
 The status then reads `risk:normal: signed by Jordan's dashboard, and reviewed`. The label stays `risk:normal`, and the gate adds no `human-approved`. **If any point fails, or a read does, the PR is judged exactly as if there were no signature**, and the job summary says which one, for example `signed by Jordan's dashboard: does not count, because signature 1 is more than 7 days old`.
 
@@ -239,7 +240,7 @@ The files are read only when all else holds, so no other PR costs a read: the ti
 
 **Off switch:** an empty list (`const EDIT_KEYS = [];`). Then no PR passes this way, and nothing more is read. That is how it stands until the first key is added.
 
-**Residual risk.** Whoever holds the private half, or can save in the dashboard as the owner, can change a vision without him: the reviewer still reads it, and nothing but those two files can be changed. After an undo the files are the same bytes as before the change, so its old signature fits once more until it is 7 days old; somebody with the owner's GitHub identity, which agents have, could put that one change back, in his own words. And as with `human-approved`, a pass is not taken back when the default branch moves after the re-check.
+**Residual risk.** Whoever holds the private half, or can save in the dashboard as the owner, can change a vision without him: the reviewer still reads it, and nothing but those two files can be changed. Until it is 7 days old, a signature fits as long as the two files on the default branch read as they did before the change: after an undo, after its PR was closed without merging, and for a first wording alone that he replaced before the merge. Somebody who can push to the repo and acts with the owner's GitHub identity, which agents have, could then bring that change in, in his own words. Without his identity it takes a PR that he opened: pushing an earlier signed commit to its branch, or opening it again. And as with `human-approved`, a pass is not taken back when the default branch moves after the re-check.
 
 `gate/signed-edit-example/signed-edit.json` is one signed change of a made-up vision, made by portfolio-ops's own code with a key that was thrown away. portfolio-ops has the same file, and both test suites hold it to one hash, so neither side can change the signed text alone.
 
