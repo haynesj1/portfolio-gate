@@ -87,7 +87,7 @@ function harness({ headSha = 'H', event = 'pull_request_target', action = 'synch
     payload: issueEvent || { action, label: action === 'labeled' ? { name: 'human-approved' } : undefined, pull_request: { number: 1, updated_at: '2026-11-06T10:00:00Z' } },
   };
   const core = { info() {}, warning() {}, summary: { addHeading() { return this; }, addList(l) { summary.push(...l); return this; }, write: async () => {} } };
-  return { github, run: () => script(github, context, core, require), written, added, removed, summary, seenRefs, contentReads, compares, refReads, runReads, issueEventReads, gate: () => written.filter((s) => s.context === 'review-gate').at(-1) };
+  return { github, run: (built = script) => built(github, context, core, require), written, added, removed, summary, seenRefs, contentReads, compares, refReads, runReads, issueEventReads, gate: () => written.filter((s) => s.context === 'review-gate').at(-1) };
 }
 
 test('workflow: owner approval after the head was first seen passes', async () => {
@@ -1214,4 +1214,76 @@ test('workflow: a Claude review stands in while Codex says it is out, read from 
     await x.run();
     assert.deepEqual([x.gate().state, x.gate().description], ['pending', 'Waiting for a completed review of this commit']);
   }
+});
+
+// ---- changes the owner saved in his dashboard (#54) -------------------------
+const crypto54 = require('node:crypto');
+const SITE54 = crypto54.generateKeyPairSync('ed25519'); // of this run alone
+const HEX54 = Buffer.from(SITE54.publicKey.export({ format: 'jwk' }).x, 'base64url').toString('hex');
+// The built gate as it will be with a key in it: that one line is all that changes.
+const LIST54 = /^( *)const EDIT_KEYS = \[.*\];$/m;
+const keyed54 = new AsyncFunction('github', 'context', 'core', 'require', body.join('\n').replace(LIST54, (_, room) => `${room}const EDIT_KEYS = ['${HEX54}'];`));
+const sum54 = (kind, text) => crypto54.createHash(kind).update(text).digest('hex');
+const two54 = (word) => ({ json: `{ "purpose": "${word} – café" }\n`, md: `# ${word} – café\n` });
+const line54 = (from, to, ms) => {
+  const prints = [from.json, from.md, to.json, to.md].map((t) => sum54('sha256', t)); const at = new Date(ms).toISOString();
+  return `Dashboard signature: v1 ${at} ${prints.join(' ')} ${crypto54.sign(null, Buffer.from(['portfolio-ops vision edit v1', 'haynesj1/clear80', at, ...prints].join('\n')), SITE54.privateKey).toString('hex')}`;
+};
+const NOW54 = Date.parse('2026-12-23T12:00:00Z'); const [A54, B54, X54] = ['A', 'B', 'X'].map(two54);
+const TIP54 = 'a'.repeat(40); const FORK54 = 'b'.repeat(40); const HEAD54 = 'c'.repeat(40); const MOVED54 = 'd'.repeat(40);
+const VISION54 = ['docs/vision.json', 'docs/vision.md'].map((filename) => ({ filename, status: 'modified', patch: '+x', additions: 1, deletions: 1 }));
+const WAITS54 = 'risk:normal: waiting for human-approved — protected path docs/vision.json';
+// GitHub with the vision at each commit. `asked`: the variables of each query. `tips`: the default branch at each read, the last one from then on.
+function signed54(t, { message = `Change the purpose\n\nDashboard edit: {}\n${line54(A54, B54, NOW54 - 60e3)}`, files = VISION54, tips = [TIP54], at = {}, mode = 0o100644, branch = 'main', graphql, author = OWNER, headRepo = { full_name: `${OWNER}/clear80` }, ...more } = {}) {
+  t.mock.timers.reset(); t.mock.timers.enable({ apis: ['Date'], now: NOW54 });
+  const texts = { [TIP54]: A54, [FORK54]: A54, [HEAD54]: B54, [MOVED54]: X54, ...at }; const asked = []; const queries = []; let reads = 0;
+  const h = harness({ headSha: HEAD54, repoName: 'clear80', files, comments: [codexComment(HEAD54)], mergeBase: FORK54, baseRef: branch, headRef: 'vision-edit/0f3c9a7e-1b2d-4c5e-8f90-000000000001', commits: [{ sha: HEAD54, author: { login: OWNER }, commit: { message } }], ...more });
+  const { get } = h.github.rest.pulls; h.github.rest.pulls.get = async (a) => { const r = await get(a); r.data.base.repo.default_branch = branch; r.data.user.login = author; r.data.head.repo = headRepo; return r; };
+  h.github.rest.git.getRef = async ({ ref }) => { h.refReads.push(ref); const sha = tips[Math.min(reads, tips.length - 1)]; reads += 1; if (!sha) throw Object.assign(new Error('nf'), { status: 500 }); return { data: { object: { sha } } }; };
+  const entry = (text) => ({ mode, oid: sum54('sha1', `blob ${Buffer.byteLength(text)}\0${text}`), object: { text } });
+  h.github.graphql = graphql ?? (async (query, { owner, repo, ...oids }) => { queries.push(query); asked.push({ owner, repo, ...oids }); return { repository: Object.fromEntries(Object.entries(oids).map(([k, oid]) => [k, { json: entry(texts[oid].json), md: entry(texts[oid].md) }])) }; });
+  return { ...h, asked, queries, said: () => h.summary.find((l) => l.startsWith("signed by Jordan's dashboard")) };
+}
+
+test('workflow: a PR that is exactly what the owner saved passes, by files read at three commits and once more after the pass (#54)', async (t) => {
+  const h = signed54(t); await h.run(keyed54);
+  assert.deepEqual(h.written.map((s) => [s.state, s.description, s.sha]), [['success', "risk:normal: signed by Jordan's dashboard, and reviewed", HEAD54]]);
+  assert.deepEqual([h.added, h.removed], [['risk:normal'], []], 'its tier stays, and no human-approved is added'); assert.equal(h.said(), "signed by Jordan's dashboard: yes, 1 saved change(s), and nothing else");
+  const vars = { owner: OWNER, repo: 'clear80', tip: TIP54, fork: FORK54, head: HEAD54 }; assert.deepEqual([h.asked, h.refReads, h.compares], [[vars, vars], ['heads/main', 'heads/main'], [`${TIP54}...${HEAD54}`, `${TIP54}...${HEAD54}`]]);
+  for (const part of ['json: file(path: "docs/vision.json") { mode oid object { ... on Blob { text } } }', 'md: file(path: "docs/vision.md") { mode oid', 'tip: object(oid: $tip) { ... on Commit {', 'fork: object(oid: $fork)', 'head: object(oid: $head)']) assert.ok(h.queries[0].includes(part), part);
+  const master = signed54(t, { branch: 'master' }); await master.run(keyed54); assert.deepEqual([master.gate().state, master.refReads[0]], ['success', 'heads/master'], 'the default branch by its name');
+});
+
+test('workflow: without a key, without a signature or with another file nothing more is read, and all is as before (#54)', async (t) => {
+  for (const [name, more, built, says] of [
+    ['no key', {}, new AsyncFunction('github', 'context', 'core', 'require', body.join('\n').replace(LIST54, 'const EDIT_KEYS = [];')), /has no key/], ['no signature', { message: 'Change the purpose' }, keyed54, null], ['no message', { commits: [{ author: { login: OWNER } }] }, keyed54, null],
+    ['another file too', { files: [...VISION54, { filename: 'docs/ideas.json', status: 'modified', patch: '+x', additions: 1 }] }, keyed54, /does more/], ['another base branch', { baseRef: 'develop' }, keyed54, null], ['a line that was changed', { message: line54(A54, B54, NOW54 - 60e3).replace(/.$/, (c) => (c === '0' ? '1' : '0')) }, keyed54, /does not hold/], ['too old', { message: line54(A54, B54, NOW54 - 8 * 864e5) }, keyed54, /days old/],
+    // Anybody can read a signature in a public repo and open a PR from a fork with it.
+    ['another author, from a fork', { author: 'someone', headRepo: { full_name: 'someone/clear80' } }, keyed54, /not opened by the owner/], ['another author, on a branch of this repo', { author: 'someone' }, keyed54, /not opened by the owner/],
+    ['the owner, from a fork', { headRepo: { full_name: `${OWNER}/clear80-1` } }, keyed54, /not in this repo/], ['the head repo is gone', { headRepo: null }, keyed54, /not in this repo/], ['the owner, on another branch', { headRef: 'feature/vision' }, keyed54, /not one for a change/],
+  ]) {
+    const h = signed54(t, more); if (name === 'another base branch') { const { get } = h.github.rest.pulls; h.github.rest.pulls.get = async (a) => { const r = await get(a); r.data.base.repo.default_branch = 'main'; return r; }; }
+    await h.run(built); assert.deepEqual([h.gate().state, h.gate().description, h.asked, h.refReads, h.compares], ['pending', WAITS54, [], [], []], name);
+    if (says) assert.match(h.said(), says, name); else if (name !== 'another base branch') assert.equal(h.said(), undefined, name); else assert.match(h.said(), /default branch/);
+  }
+});
+
+test('workflow: a read that fails, a link, or a vision that moved on: his approval is asked as before (#54)', async (t) => {
+  const failed = async () => { throw Object.assign(new Error('Could not resolve file for path docs/vision.md'), { errors: [] }); };
+  for (const [name, more, says] of [
+    ['the branch', { tips: [null] }, /could not be read/], ['the merge base', { mergeBase: undefined }, /could not be read/], ['the files', { graphql: failed }, /could not be read/], ['an answer with nothing in it', { graphql: async () => ({ repository: null }) }, /could not be read/], ['a commit that is not there', { graphql: async () => ({ repository: { tip: null, fork: null, head: null } }) }, /not ordinary files/],
+    ['a link', { mode: 0o120000 }, /not ordinary files/], ['the default branch has another vision', { tips: [MOVED54] }, /has changed on the default branch/], ['other files at the head', { at: { [HEAD54]: X54 } }, /not what the last signature says/],
+  ]) { const h = signed54(t, more); await h.run(keyed54); assert.deepEqual([h.written.length, h.gate().state, h.gate().description], [1, 'pending', WAITS54], name); assert.match(h.said(), says, name); }
+});
+
+test('workflow: the default branch moves between the pass and the re-check: the pass is taken back (#54)', async (t) => {
+  const h = signed54(t, { tips: [TIP54, MOVED54] }); await h.run(keyed54);
+  assert.deepEqual(h.written.map((s) => [s.state, s.description]), [['success', "risk:normal: signed by Jordan's dashboard, and reviewed"], ['pending', WAITS54]]); assert.match(h.said(), /has changed on the default branch/);
+  // A move that leaves the vision as it is changes nothing.
+  const other = signed54(t, { tips: [TIP54, MOVED54], at: { [MOVED54]: A54 } }); await other.run(keyed54); assert.deepEqual(other.written.map((s) => s.state), ['success']);
+});
+
+test('the built script stays under 120,000 bytes: GitHub\'s runner gets it as one value, and Linux takes 131,072 at most (#54)', () => {
+  assert.equal(body.filter((l) => LIST54.test(l)).length, 1);
+  const bytes = Buffer.byteLength(body.join('\n')); assert.ok(bytes > 100000 && bytes < 120000, `${bytes} bytes`);
 });
