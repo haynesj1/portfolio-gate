@@ -24,13 +24,13 @@ const labelled = (at, extra = {}) => ({ event: 'labeled', label: { name: 'human-
 const run = (sha, at, pr = 1, path = '.github/workflows/pr-gate.yml') => ({ head_sha: sha, created_at: at, path, pull_requests: [{ number: pr }] });
 const code = [{ filename: 'src/app.ts', status: 'modified', patch: '+x', additions: 1 }];
 
-function harness({ headSha = 'H', event = 'pull_request_target', action = 'synchronize', files = code, comments = [], timeline = [], runs = [], labels = [], headRef = 'feature', ops = null, issue = null, openPrs = [], issueEvent = null, pushRef = undefined, repoName = 'r', reviewComments = [], baseSha = 'BASE', contents = {}, mergeBase = undefined, commits = [{ author: { login: OWNER } }], baseRef = 'main', baseTip = undefined, compareData = {}, rawDiffs = {}, issueEvents = [] }) {
+function harness({ headSha = 'H', event = 'pull_request_target', action = 'synchronize', files = code, comments = [], timeline = [], runs = [], labels = [], headRef = 'feature', ops = null, issue = null, openPrs = [], issueEvent = null, pushRef = undefined, repoName = 'r', reviewComments = [], baseSha = 'BASE', contents = {}, mergeBase = undefined, commits = [{ author: { login: OWNER } }], baseRef = 'main', baseTip = undefined, compareData = {}, rawDiffs = {}, issueEvents = [], author = OWNER, title = 't' }) {
   const written = []; const added = []; const removed = []; const summary = []; const seenRefs = []; const contentReads = []; const compares = []; const refReads = []; const runReads = []; const issueEventReads = [];
   const github = {
     paginate: async (fn, args) => fn(args),
     rest: {
       pulls: {
-        get: async () => ({ data: { state: 'open', draft: false, title: 't', body: '', user: { login: OWNER }, labels: labels.map((name) => ({ name })), head: { sha: headSha, ref: headRef }, base: { sha: baseSha, ref: baseRef, repo: { default_branch: 'main' } } } }),
+        get: async () => ({ data: { state: 'open', draft: false, title, body: '', user: { login: author }, labels: labels.map((name) => ({ name })), head: { sha: headSha, ref: headRef }, base: { sha: baseSha, ref: baseRef, repo: { default_branch: 'main' } } } }),
         listFiles: async () => files,
         list: async () => openPrs,
         listCommits: async () => commits,
@@ -498,6 +498,38 @@ test('workflow: answered Codex findings pass their thread fields through; the PR
   assert.equal(docs.gate().state, 'failure');
 });
 
+// ---- Dependabot's own commits -------------------------------------------
+test('workflow: only verified commits with the login dependabot[bot] count as Dependabot\'s', async () => {
+  const BOT = 'dependabot[bot]';
+  // As GitHub's list of a pull request's commits gives them.
+  const commit = (login, verified, name = login) => ({ author: login ? { login } : null, commit: { author: { name }, verification: { verified } } });
+  const own = commit(BOT, true);
+  const cases = [
+    ['a verified commit', [own], 'low'],
+    ['two verified commits', [own, own], 'low'],
+    ['an unverified commit with the login', [commit(BOT, false)], 'normal'],
+    ['a name without a login', [commit(null, false, BOT)], 'normal'],
+    ['a name without a login, verified', [commit(null, true, BOT)], 'normal'],
+    ['another author, verified', [commit(OWNER, true)], 'normal'],
+    ['a mix: another author too', [own, commit(OWNER, true)], 'normal'],
+    ['a mix: an unverified one too', [own, commit(BOT, false)], 'normal'],
+    ['a mix: a name without a login too', [commit(null, false, BOT), own], 'normal'],
+    ['no verification', [{ author: { login: BOT }, commit: { author: { name: BOT } } }], 'normal'],
+    ['no verified field', [{ author: { login: BOT }, commit: { author: { name: BOT }, verification: {} } }], 'normal'],
+    ['verified is not true itself', [commit(BOT, 'true')], 'normal'],
+    ['no commit data', [{ author: { login: BOT } }], 'normal'],
+    ['no commits', [], 'normal'],
+  ];
+  for (const [name, commits, risk] of cases) {
+    const h = harness({ author: BOT, title: 'Bump a from 1.2.3 to 1.2.4', commits, comments: [codexComment('H')], runs: [run('H', '2026-11-06T09:00:00Z')],
+      files: [{ filename: 'package-lock.json', status: 'modified', patch: '+x', additions: 1 }] });
+    await h.run();
+    assert.deepEqual(h.added, [`risk:${risk}`], name);
+    assert.equal(h.gate().state, risk === 'low' ? 'success' : 'pending', name);
+    if (risk === 'normal') assert.match(h.gate().description, /not a pure Dependabot patch bump/, name);
+  }
+});
+
 // ---- approved copies (#19) ----------------------------------------------
 const CALLER = '.github/workflows/pr-gate.yml';
 const callerText = fs.readFileSync(path.join(__dirname, '..', 'caller', 'pr-gate.yml'), 'utf8');
@@ -520,7 +552,8 @@ test('workflow: the approved list holds the shared AGENTS.md block, embedded as 
   const g = require('./gate');
   assert.equal(g.approvedListError(approvedFile), null);
   assert.deepEqual(approvedFile.blocks, [{ path: 'AGENTS.md', start: '<!-- portfolio-ops:common:start -->', end: '<!-- portfolio-ops:common:end -->',
-    sha256: ['840897ca65c88d7fcb06ce1ec24de0ba7b7748b981a6e676f6d9f672f5845eeb'] }]);
+    sha256: ['840897ca65c88d7fcb06ce1ec24de0ba7b7748b981a6e676f6d9f672f5845eeb',
+      '0a96eadc069cfcc4d43fbf5e26411bfe00c91c02c348eabcb26049b63d5cc21e'] }]);
   // The built workflow embeds the same list (the build only adds the caller's hash to its file entry).
   const embedded = JSON.parse(/const APPROVED_COPIES = (.*);$/m.exec(yml)[1]);
   const expected = structuredClone(approvedFile);

@@ -666,8 +666,8 @@ function approvedCopy({ list, files, contents }) {
   } catch { return no; }
 }
 
-// commits: authors of every commit on the PR (logins), used so that code
-// pushed onto a Dependabot branch by anyone else loses the Dependabot path.
+// commitAuthors: per commit on the PR, its author's login if GitHub verified the
+// commit, else ''. Only when all are Dependabot's does the Dependabot path apply.
 // approvedCopies / copyContents: see approvedCopy above (absent: no approved copies).
 // manifestContents: see agentSafe (absent: every package.json is a dependency change).
 // fixedListIssue: see fixedListMark (absent: no linked issue).
