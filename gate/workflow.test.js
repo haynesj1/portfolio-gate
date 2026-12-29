@@ -499,10 +499,11 @@ test('workflow: answered Codex findings pass their thread fields through; the PR
 });
 
 // ---- Dependabot's own commits -------------------------------------------
-test('workflow: only verified commits with the login dependabot[bot] count as Dependabot\'s', async () => {
+test('workflow: only commits made and signed by GitHub for Dependabot count as Dependabot\'s', async () => {
   const BOT = 'dependabot[bot]';
   // As GitHub's list of a pull request's commits gives them.
-  const commit = (login, verified, name = login) => ({ author: login ? { login } : null, commit: { author: { name }, verification: { verified } } });
+  const GITHUB = { login: 'web-flow' };
+  const commit = (login, verified, name = login, committer = GITHUB) => ({ author: login ? { login } : null, committer, commit: { author: { name }, verification: { verified } } });
   const own = commit(BOT, true);
   const cases = [
     ['a verified commit', [own], 'low'],
@@ -514,10 +515,17 @@ test('workflow: only verified commits with the login dependabot[bot] count as De
     ['a mix: another author too', [own, commit(OWNER, true)], 'normal'],
     ['a mix: an unverified one too', [own, commit(BOT, false)], 'normal'],
     ['a mix: a name without a login too', [commit(null, false, BOT), own], 'normal'],
-    ['no verification', [{ author: { login: BOT }, commit: { author: { name: BOT } } }], 'normal'],
-    ['no verified field', [{ author: { login: BOT }, commit: { author: { name: BOT }, verification: {} } }], 'normal'],
+    ['no verification', [{ author: { login: BOT }, committer: GITHUB, commit: { author: { name: BOT } } }], 'normal'],
+    ['no verified field', [{ author: { login: BOT }, committer: GITHUB, commit: { author: { name: BOT }, verification: {} } }], 'normal'],
     ['verified is not true itself', [commit(BOT, 'true')], 'normal'],
-    ['no commit data', [{ author: { login: BOT } }], 'normal'],
+    ['no commit data', [{ author: { login: BOT }, committer: GITHUB }], 'normal'],
+    ['another committer', [commit(BOT, true, BOT, { login: OWNER })], 'normal'],
+    ['Dependabot as committer', [commit(BOT, true, BOT, { login: BOT })], 'normal'],
+    ['no committer', [commit(BOT, true, BOT, null)], 'normal'],
+    ['a committer without a login', [commit(BOT, true, BOT, {})], 'normal'],
+    ['a mix: another committer too', [own, commit(BOT, true, BOT, { login: OWNER })], 'normal'],
+    ['249 commits', Array(249).fill(own), 'low'],
+    ['250 commits', Array(250).fill(own), 'normal'],
     ['no commits', [], 'normal'],
   ];
   for (const [name, commits, risk] of cases) {

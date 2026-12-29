@@ -666,8 +666,8 @@ function approvedCopy({ list, files, contents }) {
   } catch { return no; }
 }
 
-// commitAuthors: per commit on the PR, its author's login if GitHub verified the
-// commit, else ''. Only when all are Dependabot's does the Dependabot path apply.
+// commitAuthors: per commit on the PR, its author's login if GitHub made and signed
+// it, else ''. The Dependabot path needs a complete list, all Dependabot's.
 // approvedCopies / copyContents: see approvedCopy above (absent: no approved copies).
 // manifestContents: see agentSafe (absent: every package.json is a dependency change).
 // fixedListIssue: see fixedListMark (absent: no linked issue).
@@ -680,7 +680,7 @@ function classify({ author, title, labels, files, commitAuthors = [], headRef, p
   const protectedPaths = files.flatMap(pathsOf).filter(isProtected);
   if (protectedPaths.length) { const reasons = protectedPaths.map((n) => `protected path ${n}`); return { risk: 'normal', reasons, agentWhy: reasons[0] }; }
   if (author === 'dependabot[bot]') {
-    const onlyDependabot = commitAuthors.length > 0 && commitAuthors.every((a) => a === 'dependabot[bot]');
+    const onlyDependabot = commitAuthors.length > 0 && commitAuthors.length < PR_COMMITS_LIMIT && commitAuthors.every((a) => a === 'dependabot[bot]');
     const onlyManifests = files.every((f) => isDependencyFile(f.filename));
     return isPatchBump(title) && onlyDependabot && onlyManifests
       ? { risk: 'low', reasons: ['dependency patch bump (Dependabot commits, manifests only)'], agentWhy: null }
